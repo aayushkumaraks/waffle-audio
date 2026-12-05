@@ -25,7 +25,7 @@ class TestAPIHelpers(unittest.TestCase):
             _parse_cors_origins("http://localhost:3000, http://127.0.0.1:5173"),
             ["http://localhost:3000", "http://127.0.0.1:5173"],
         )
-        self.assertEqual(_parse_cors_origins(""), ["*"])
+        self.assertEqual(_parse_cors_origins(""), [])
 
     def test_audio_to_wav_bytes(self) -> None:
         audio = np.sin(np.linspace(0, 2 * np.pi, 160)).astype(np.float32)
@@ -173,7 +173,7 @@ class TestAPIEndpoints(unittest.TestCase):
             response = self.client.post("/conversation/barge-in")
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.json(), {"status": "interrupted"})
-            mock_p_interrupt.assert_called_once()
+            self.assertGreaterEqual(mock_p_interrupt.call_count, 1)
             mock_c_barge_in.assert_called_once()
 
 

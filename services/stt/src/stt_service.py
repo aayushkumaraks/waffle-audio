@@ -80,6 +80,7 @@ class STTService:
         self._transcriber: Optional[Transcriber] = None
         self._stream: Optional[Stream] = None
         
+        self._lock = threading.RLock()
         self._listener_adapters: dict[
             STTListener,
             _MoonshineListenerAdapter,
@@ -94,72 +95,93 @@ class STTService:
         self._shutdown = threading.Event()
 
     def start(self) -> None:
-        if self._stream is not None:
-            raise ServiceAlreadyStarted("STTService is already running.")
+        with self._lock:
+            if self._stream is not None:
+                raise ServiceAlreadyStarted("STTService is already running.")
 
-        logger.info("Loading Moonshine model...")
+            logger.info("Loading Moonshine model...")
 
-        model_path, model_arch = get_model_for_language(
-            self._config.language
-        )
+            model_path, model_arch = get_model_for_language(
+                self._config.language
+            )
 
-        self._transcriber = Transcriber(
-            model_path=model_path,
-            model_arch=model_arch,
-            update_interval=self._config.update_interval,
-        )
+            transcriber = Transcriber(
+                model_path=model_path,
+                model_arch=model_arch,
+                update_interval=self._config.update_interval,
+            )
+            stream = transcriber.create_stream(
+                update_interval=self._config.update_interval
+            )
+            try:
+                stream.start()
+                self._listener_adapters.clear()
+                for listener in self._listeners:
+                    adapter = _MoonshineListenerAdapter(listener)
+                    self._listener_adapters[listener] = adapter
+                    stream.add_listener(adapter)
+            except Exception:
+                try:
+                    stream.stop()
+                except Exception:
+                    pass
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+                self._listener_adapters.clear()
+                raise
 
-        self._stream = self._transcriber.create_stream(
-            update_interval=self._config.update_interval
-        )
+            self._transcriber = transcriber
+            self._stream = stream
+            self._shutdown.clear()
 
-        self._stream.start()
+            self._worker_thread = threading.Thread(
+                target=self._process_audio_queue,
+                name="stt-worker",
+                daemon=True,
+            )
+            self._worker_thread.start()
 
-        for listener in self._listeners:
-            adapter = _MoonshineListenerAdapter(listener)
-            self._listener_adapters[listener] = adapter
-            self._stream.add_listener(adapter)
-
-        self._shutdown.clear()
-
-        self._worker_thread = threading.Thread(
-            target=self._process_audio_queue,
-            name="stt-worker",
-            daemon=True,
-        )
-
-        self._worker_thread.start()
-
-        logger.info("STTService started.")
+            logger.info("STTService started.")
 
     def stop(self) -> None:
-        if self._stream is None:
-            return
+        with self._lock:
+            if self._stream is None:
+                return
+            worker = self._worker_thread
+            self._shutdown.set()
 
         logger.info("Stopping STTService...")
 
-        self._shutdown.set()
+        # Drain queued audio before sending _STOP so the sentinel is never dropped
+        while True:
+            try:
+                self._audio_queue.get_nowait()
+            except queue.Empty:
+                break
 
         try:
             self._audio_queue.put_nowait(_STOP)
         except queue.Full:
             pass
 
-        if self._worker_thread is not None:
-
-            self._worker_thread.join(timeout=5)
-
-            if self._worker_thread.is_alive():
+        if worker is not None:
+            worker.join(timeout=5)
+            if worker.is_alive():
                 logger.error("Worker thread failed to stop within timeout.")
 
-        try:
-            self._stream.stop()
-        finally:
-            self._stream.close()
-
-        self._stream = None
-        self._transcriber = None
-        self._worker_thread = None
+        with self._lock:
+            stream = self._stream
+            self._stream = None
+            self._transcriber = None
+            self._worker_thread = None
+            self._listener_adapters.clear()
+            if stream is not None:
+                try:
+                    stream.stop()
+                finally:
+                    stream.close()
 
         while True:
             try:
@@ -170,29 +192,31 @@ class STTService:
         logger.info("STTService stopped.")
 
     def add_listener(self, listener: STTListener) -> None:
-        if listener in self._listeners:
-            return
+        with self._lock:
+            if listener in self._listeners:
+                return
 
-        self._listeners.add(listener)
+            self._listeners.add(listener)
 
-        if self._stream is None:
-            return
+            if self._stream is None:
+                return
 
-        adapter = _MoonshineListenerAdapter(listener)
-        self._listener_adapters[listener] = adapter
+            adapter = _MoonshineListenerAdapter(listener)
+            self._listener_adapters[listener] = adapter
 
-        self._stream.add_listener(adapter)
+            self._stream.add_listener(adapter)
 
     def remove_listener(self, listener: STTListener) -> None:
-        self._listeners.discard(listener)
+        with self._lock:
+            self._listeners.discard(listener)
 
-        adapter = self._listener_adapters.pop(listener, None)
+            adapter = self._listener_adapters.pop(listener, None)
 
-        if adapter is None:
-            return
+            if adapter is None:
+                return
 
-        if self._stream is not None:
-            self._stream.remove_listener(adapter)
+            if self._stream is not None:
+                self._stream.remove_listener(adapter)
 
     def push(self, audio_data: AudioBuffer, sample_rate: int) -> None:
         """
@@ -207,17 +231,33 @@ class STTService:
             logger.warning("Audio queue full. Dropping audio chunk.")
             raise AudioQueueFull("Audio queue is full.")
 
+    def _flush_same_rate_batch(self, chunks: list[AudioBuffer], sample_rate: int) -> None:
+        if not chunks:
+            return
+        audio_data = chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
+        with self._lock:
+            stream = self._stream
+            if stream is None or self._shutdown.is_set():
+                return
+            try:
+                stream.add_audio(audio_data, sample_rate)
+            except Exception:
+                logger.exception("Error while processing audio batch.")
+
     def _process_audio_queue(self) -> None:
-        while True:
-            item = self._audio_queue.get()
+        while not self._shutdown.is_set():
+            try:
+                item = self._audio_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
 
             if item is _STOP:
                 break
 
-            batch: list[AudioChunk] = [item]
+            batch: list[AudioChunk] = [item]  # type: ignore[list-item]
             stop_requested = False
 
-            while True:
+            while not self._shutdown.is_set():
                 try:
                     queued = self._audio_queue.get_nowait()
                 except queue.Empty:
@@ -227,22 +267,19 @@ class STTService:
                     stop_requested = True
                     break
 
-                batch.append(queued)
+                batch.append(queued)  # type: ignore[arg-type]
 
-            audio_chunks = [audio for audio, _ in batch]
-            sample_rate = batch[0][1]
-
-            audio_data = (
-                audio_chunks[0]
-                if len(audio_chunks) == 1
-                else np.concatenate(audio_chunks)
-            )
-
-            try:
-                if self._stream is not None:
-                    self._stream.add_audio(audio_data, sample_rate)
-            except Exception:
-                logger.exception("Error while processing audio batch.")
+            # Flush contiguous chunks sharing the same sample rate
+            current_rate = batch[0][1]
+            same_rate_chunks: list[AudioBuffer] = []
+            for audio, rate in batch:
+                if rate != current_rate:
+                    self._flush_same_rate_batch(same_rate_chunks, current_rate)
+                    same_rate_chunks = [audio]
+                    current_rate = rate
+                else:
+                    same_rate_chunks.append(audio)
+            self._flush_same_rate_batch(same_rate_chunks, current_rate)
 
             if stop_requested:
                 break

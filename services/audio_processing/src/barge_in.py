@@ -9,6 +9,7 @@ Coordinates stopping assistant speech immediately when user speech is confirmed:
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
@@ -32,6 +33,7 @@ class BargeInController:
         self._llm = llm
         self._on_barge_in = on_barge_in
         self._enabled = True
+        self._lock = threading.Lock()
 
     @property
     def enabled(self) -> bool:
@@ -50,8 +52,12 @@ class BargeInController:
         if self._player is not None and getattr(self._player, "is_playing", False):
             is_busy = True
 
-        if self._manager is not None and getattr(self._manager, "_pending_generation", False):
-            is_busy = True
+        if self._manager is not None:
+            if hasattr(self._manager, "is_generating"):
+                if self._manager.is_generating:
+                    is_busy = True
+            elif getattr(self._manager, "_pending_generation", False):
+                is_busy = True
 
         if is_busy:
             self.trigger_barge_in()
@@ -61,38 +67,39 @@ class BargeInController:
         pass
 
     def trigger_barge_in(self) -> None:
-        """Execute instant interruption signals across all active pipeline stages."""
-        logger.info("Executing instant barge-in interruption signals.")
+        """Execute instant interruption signals upstream-to-downstream under a lock."""
+        with self._lock:
+            logger.info("Executing instant barge-in interruption signals.")
 
-        # 1. Stop and flush audio playback output buffer
-        if self._player is not None and hasattr(self._player, "interrupt"):
-            try:
-                self._player.interrupt()
-            except Exception:
-                logger.exception("Error interrupting audio player on barge-in.")
+            # 1. Abort upstream LLM generation and manager state first
+            if self._manager is not None and hasattr(self._manager, "barge_in"):
+                try:
+                    self._manager.barge_in()
+                except Exception:
+                    logger.exception("Error triggering conversation manager barge-in.")
+            elif self._llm is not None and hasattr(self._llm, "abort"):
+                try:
+                    self._llm.abort()
+                except Exception:
+                    logger.exception("Error aborting LLM on barge-in.")
 
-        # 2. Abort LLM token streaming
-        if self._manager is not None and hasattr(self._manager, "barge_in"):
-            try:
-                self._manager.barge_in()
-            except Exception:
-                logger.exception("Error triggering conversation manager barge-in.")
-        elif self._llm is not None and hasattr(self._llm, "abort"):
-            try:
-                self._llm.abort()
-            except Exception:
-                logger.exception("Error aborting LLM on barge-in.")
+            # 2. Purge text-to-TTS queue
+            if self._tts is not None and hasattr(self._tts, "interrupt"):
+                try:
+                    self._tts.interrupt()
+                except Exception:
+                    logger.exception("Error interrupting TTS on barge-in.")
 
-        # 3. Purge text-to-TTS queue
-        if self._tts is not None and hasattr(self._tts, "interrupt"):
-            try:
-                self._tts.interrupt()
-            except Exception:
-                logger.exception("Error interrupting TTS on barge-in.")
+            # 3. Stop and flush audio playback output buffer last so no late chunks slip through
+            if self._player is not None and hasattr(self._player, "interrupt"):
+                try:
+                    self._player.interrupt()
+                except Exception:
+                    logger.exception("Error interrupting audio player on barge-in.")
 
-        # 4. Notify UI / external callbacks
-        if self._on_barge_in is not None:
-            try:
-                self._on_barge_in()
-            except Exception:
-                logger.exception("Error in on_barge_in callback.")
+            # 4. Notify UI / external callbacks
+            if self._on_barge_in is not None:
+                try:
+                    self._on_barge_in()
+                except Exception:
+                    logger.exception("Error in on_barge_in callback.")

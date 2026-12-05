@@ -8,6 +8,8 @@ directly in memory without network or JSON serialization overhead.
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from typing import Callable
 
 import numpy as np
@@ -29,8 +31,6 @@ from services.llm.src import LLMListener, LLMProvider, LLMProviderConfig, LLMSer
 from services.stt.src import AudioQueueFull, STTConfig, STTListener, STTService
 from services.tools import ToolManager
 from services.tts.src import TTSConfig, TTSService
-
-from services.logging_config import setup_app_logging
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +54,6 @@ class UnifiedPipeline:
         trigger_mode: bool = False,
         assistant_name: str | None = None,
     ) -> None:
-        setup_app_logging()
         self.vad = VADService(vad_config or VADConfig())
 
         self.echo_canceller: EchoCanceller = (
@@ -98,35 +97,61 @@ class UnifiedPipeline:
         # Feed audio player playback monitor to AEC reference input
         self.player.add_playback_monitor(self.echo_canceller.feed_reference)
 
+        self._lock = threading.RLock()
         self._started = False
+        self._last_drop_warn = 0.0
 
     def start(self) -> None:
-        """Start all underlying services in-process."""
-        if self._started:
-            return
+        """Start all underlying services in-process, rolling back on failure."""
+        with self._lock:
+            if self._started:
+                return
 
-        self.vad.start()
-        self.player.start()
-        self.tts.start()
-        self.llm.start()
-        self.manager.start()
-        self.stt.start()
-        self._started = True
-        logger.info("Unified voice pipeline started in-process.")
+            ordered = [
+                ("vad", self.vad),
+                ("player", self.player),
+                ("tts", self.tts),
+                ("llm", self.llm),
+                ("manager", self.manager),
+                ("stt", self.stt),
+            ]
+            started: list[tuple[str, object]] = []
+            try:
+                for name, svc in ordered:
+                    svc.start()  # type: ignore[attr-defined]
+                    started.append((name, svc))
+            except Exception:
+                for name, svc in reversed(started):
+                    try:
+                        svc.stop()  # type: ignore[attr-defined]
+                    except Exception:
+                        logger.exception("Failed rolling back service '%s' during start.", name)
+                raise
+
+            self._started = True
+            logger.info("Unified voice pipeline started in-process.")
 
     def stop(self) -> None:
         """Stop all underlying pipeline services cleanly."""
-        if not self._started:
-            return
+        with self._lock:
+            if not self._started:
+                return
+            self._started = False
 
-        self.vad.stop()
-        self.stt.stop()
-        self.manager.stop()
-        self.llm.stop()
-        self.tts.stop()
-        self.player.stop()
-        self._started = False
-        logger.info("Unified voice pipeline stopped.")
+            for name, svc in (
+                ("vad", self.vad),
+                ("stt", self.stt),
+                ("manager", self.manager),
+                ("llm", self.llm),
+                ("tts", self.tts),
+                ("player", self.player),
+            ):
+                try:
+                    svc.stop()  # type: ignore[attr-defined]
+                except Exception:
+                    logger.exception("Error stopping service '%s'.", name)
+
+            logger.info("Unified voice pipeline stopped.")
 
     def feed_microphone_audio(
         self,
@@ -140,27 +165,34 @@ class UnifiedPipeline:
         2. Voice activity detection (gates silence and preserves 150-200ms pre-roll)
         3. Moonshine streaming STT
         """
-        if not self._started or audio.size == 0:
-            return
+        with self._lock:
+            if not self._started or audio.size == 0:
+                return
 
-        flat_audio = audio.astype(np.float32, copy=False).flatten()
+            arr = np.asarray(audio, dtype=np.float32)
+            if arr.ndim > 1:
+                arr = arr.mean(axis=-1)
+            flat_audio = arr.ravel()
 
-        # 1. Echo Cancellation
-        cleaned_audio = self.echo_canceller.process(flat_audio, sample_rate)
+            # 1. Echo Cancellation
+            cleaned_audio = self.echo_canceller.process(flat_audio, sample_rate)
 
-        # Resample to 16 kHz if necessary
-        if sample_rate != 16000:
-            cleaned_audio = resample_audio(cleaned_audio, sample_rate, 16000)
-            sample_rate = 16000
+            # Resample to 16 kHz if necessary
+            if sample_rate != 16000:
+                cleaned_audio = resample_audio(cleaned_audio, sample_rate, 16000)
+                sample_rate = 16000
 
-        # 2. Voice Activity Detection (monitors speech start/end for barge-in)
-        self.vad.process(cleaned_audio, sample_rate)
+            # 2. Voice Activity Detection (monitors speech start/end for barge-in)
+            self.vad.process(cleaned_audio, sample_rate)
 
-        # 3. Moonshine STT (requires continuous audio including silence to finalize lines)
-        try:
-            self.stt.push(cleaned_audio, sample_rate)
-        except AudioQueueFull:
-            pass
+            # 3. Moonshine STT (requires continuous audio including silence to finalize lines)
+            try:
+                self.stt.push(cleaned_audio, sample_rate)
+            except AudioQueueFull:
+                now = time.monotonic()
+                if now - self._last_drop_warn >= 5.0:
+                    self._last_drop_warn = now
+                    logger.warning("STT audio queue full; dropping microphone frame.")
 
     def barge_in(self) -> None:
         """Manually trigger barge-in interruption."""

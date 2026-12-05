@@ -11,7 +11,8 @@ import asyncio
 import json
 import logging
 import os
-from typing import Optional
+from collections import deque
+from typing import Any, Optional
 
 import av
 import numpy as np
@@ -34,6 +35,8 @@ logger = logging.getLogger(__name__)
 _WEBRTC_RATE = 48_000
 _FRAME_SAMPLES = 960
 _STT_RATE = 16_000
+_MAX_TTS_BUFFER_SAMPLES = _WEBRTC_RATE * 5  # Cap at 5 seconds of buffered audio
+_MAX_PEER_CONNECTIONS = int(os.getenv("VOICECHAT_MAX_WEBRTC_PEERS", "4"))
 _ICE_GATHERING_TIMEOUT_SECONDS = 10.0
 _DEFAULT_STUN_SERVERS = "stun:stun.l.google.com:19302"
 
@@ -113,17 +116,20 @@ def _resample(
 
 
 def _frame_to_float32_mono(frame: av.AudioFrame) -> npt.NDArray[np.float32]:
-    """Convert any av.AudioFrame to a float32 mono numpy array."""
+    """Convert any av.AudioFrame (planar or packed) to a float32 mono numpy array."""
     arr = frame.to_ndarray().astype(np.float32)
     if "s16" in frame.format.name:
         arr /= 32_768.0
     elif "s32" in frame.format.name:
         arr /= 2_147_483_648.0
-    arr = arr.flatten()
+
     n_ch = len(frame.layout.channels)
     if n_ch > 1:
-        arr = arr.reshape(-1, n_ch).mean(axis=1)
-    return arr
+        if getattr(frame.format, "is_planar", False) and arr.ndim == 2:
+            arr = arr.mean(axis=0)
+        else:
+            arr = arr.reshape(-1, n_ch).mean(axis=1)
+    return arr.ravel()
 
 
 class TTSOutputTrack(AudioStreamTrack, TTSListener):
@@ -136,7 +142,8 @@ class TTSOutputTrack(AudioStreamTrack, TTSListener):
     ) -> None:
         AudioStreamTrack.__init__(self)
         self._loop = loop
-        self._buffer = np.array([], dtype=np.float32)
+        self._chunks: deque[npt.NDArray[np.float32]] = deque()
+        self._buffered_samples = 0
         self._aec = aec
 
     def on_synthesis_started(self) -> None:
@@ -145,27 +152,57 @@ class TTSOutputTrack(AudioStreamTrack, TTSListener):
     def on_synthesis_completed(self) -> None:
         pass
 
-    def on_audio_chunk(self, audio: AudioBuffer, sample_rate: int) -> None:
+    def clear(self) -> None:
+        """Flush any buffered audio (e.g. on barge-in)."""
+        try:
+            self._loop.call_soon_threadsafe(self._clear_on_loop)
+        except RuntimeError:
+            pass
+
+    def _clear_on_loop(self) -> None:
+        self._chunks.clear()
+        self._buffered_samples = 0
+
+    def on_audio_chunk(self, audio: AudioBuffer, sample_rate: int, text: str = "") -> None:
         if self._aec is not None and hasattr(self._aec, "feed_reference"):
             self._aec.feed_reference(audio, sample_rate)
-        self._loop.call_soon_threadsafe(self._ingest, audio.copy(), sample_rate)
+        # Resample off the asyncio event loop on the TTS worker thread
+        resampled = _resample(audio.copy(), sample_rate, _WEBRTC_RATE)
+        try:
+            self._loop.call_soon_threadsafe(self._ingest, resampled)
+        except RuntimeError:
+            pass
 
-    def _ingest(
-        self,
-        audio: npt.NDArray[np.float32],
-        sample_rate: int,
-    ) -> None:
-        resampled = _resample(audio, sample_rate, _WEBRTC_RATE)
-        self._buffer = np.concatenate([self._buffer, resampled])
+    def _ingest(self, resampled: npt.NDArray[np.float32]) -> None:
+        if resampled.size == 0:
+            return
+        self._chunks.append(resampled)
+        self._buffered_samples += len(resampled)
+        while self._buffered_samples > _MAX_TTS_BUFFER_SAMPLES and self._chunks:
+            dropped = self._chunks.popleft()
+            self._buffered_samples -= len(dropped)
+
+    def _pop_frame_samples(self) -> npt.NDArray[np.float32]:
+        if self._buffered_samples < _FRAME_SAMPLES:
+            return np.zeros(_FRAME_SAMPLES, dtype=np.float32)
+
+        parts: list[npt.NDArray[np.float32]] = []
+        needed = _FRAME_SAMPLES
+        while needed > 0 and self._chunks:
+            head = self._chunks[0]
+            if len(head) <= needed:
+                parts.append(self._chunks.popleft())
+                needed -= len(head)
+            else:
+                parts.append(head[:needed])
+                self._chunks[0] = head[needed:]
+                needed = 0
+        self._buffered_samples -= _FRAME_SAMPLES
+        return parts[0] if len(parts) == 1 else np.concatenate(parts)
 
     async def recv(self) -> av.AudioFrame:
         pts, time_base = await self.next_timestamp()
-
-        if len(self._buffer) >= _FRAME_SAMPLES:
-            samples = self._buffer[:_FRAME_SAMPLES]
-            self._buffer = self._buffer[_FRAME_SAMPLES:]
-        else:
-            samples = np.zeros(_FRAME_SAMPLES, dtype=np.float32)
+        samples = self._pop_frame_samples()
 
         frame = av.AudioFrame.from_ndarray(
             samples.reshape(1, -1),
@@ -178,13 +215,40 @@ class TTSOutputTrack(AudioStreamTrack, TTSListener):
         return frame
 
 
+def _process_browser_frame_sync(
+    frame: av.AudioFrame,
+    stt: STTService,
+    vad: VADService,
+    aec: Optional[Any] = None,
+) -> None:
+    samples = _frame_to_float32_mono(frame)
+    samples_16k = _resample(samples, frame.sample_rate, _STT_RATE)
+
+    if aec is not None and hasattr(aec, "process"):
+        samples_16k = aec.process(samples_16k, _STT_RATE)
+
+    try:
+        speech_audio = vad.process(samples_16k, _STT_RATE)
+    except Exception:
+        logger.exception("VAD processing failed.")
+        return
+
+    if speech_audio.size == 0:
+        return
+
+    try:
+        stt.push(speech_audio, _STT_RATE)
+    except AudioQueueFull:
+        pass
+
+
 async def _receive_browser_audio(
     track: MediaStreamTrack,
     stt: STTService,
     vad: VADService,
     aec: Optional[Any] = None,
 ) -> None:
-    """Continuously read browser audio, cancel echo, gate with VAD, then push to STT."""
+    """Continuously read browser audio, offloading DSP/VAD/STT work off the event loop."""
     try:
         while True:
             try:
@@ -192,27 +256,13 @@ async def _receive_browser_audio(
             except Exception:
                 break
 
-            samples = _frame_to_float32_mono(frame)
-            samples_16k = _resample(samples, frame.sample_rate, _STT_RATE)
-
-            if aec is not None and hasattr(aec, "process"):
-                samples_16k = aec.process(samples_16k, _STT_RATE)
-
-            try:
-                speech_audio = vad.process(samples_16k, _STT_RATE)
-            except Exception:
-                logger.exception("VAD processing failed.")
-                continue
-
-            if speech_audio.size == 0:
-                continue
-
-            try:
-                stt.push(speech_audio, _STT_RATE)
-            except AudioQueueFull:
-                pass
+            await asyncio.to_thread(_process_browser_frame_sync, frame, stt, vad, aec)
     finally:
-        vad.reset()
+        if not _peer_connections:
+            try:
+                vad.reset()
+            except Exception:
+                pass
 
 
 async def create_answer(
@@ -225,6 +275,11 @@ async def create_answer(
     aec: Any = None,
 ) -> dict[str, str]:
     """Accept a browser offer and return an SDP answer with gathered ICE candidates."""
+    if len(_peer_connections) >= _MAX_PEER_CONNECTIONS:
+        raise RuntimeError(
+            f"Maximum WebRTC peer connections ({_MAX_PEER_CONNECTIONS}) reached."
+        )
+
     loop = asyncio.get_running_loop()
     pc = RTCPeerConnection(RTCConfiguration(iceServers=_ice_servers()))
     _peer_connections.add(pc)
@@ -237,23 +292,53 @@ async def create_answer(
     tts.add_listener(tts_track)
     pc.addTrack(tts_track)
 
+    barge_in: Any = None
     if conversation is not None:
         from services.audio_processing.src import BargeInController
-        barge_in = BargeInController(manager=conversation, tts=tts)
+        barge_in = BargeInController(
+            manager=conversation,
+            tts=tts,
+            on_barge_in=tts_track.clear,
+        )
         vad.add_listener(barge_in)
+
+    receive_tasks: set[asyncio.Task[None]] = set()
+    cleaned_up = False
+
+    async def _cleanup_peer() -> None:
+        nonlocal cleaned_up
+        if cleaned_up:
+            return
+        cleaned_up = True
+
+        tts.remove_listener(tts_track)
+        if barge_in is not None:
+            vad.remove_listener(barge_in)
+        _peer_connections.discard(pc)
+
+        for task in list(receive_tasks):
+            task.cancel()
+        if receive_tasks:
+            await asyncio.gather(*receive_tasks, return_exceptions=True)
+        receive_tasks.clear()
+
+        try:
+            await pc.close()
+        except Exception:
+            logger.debug("Error closing WebRTC peer connection.", exc_info=True)
 
     @pc.on("track")
     async def on_track(track: MediaStreamTrack) -> None:
         if track.kind == "audio":
-            asyncio.create_task(_receive_browser_audio(track, stt, vad, aec))
+            task = asyncio.create_task(_receive_browser_audio(track, stt, vad, aec))
+            receive_tasks.add(task)
+            task.add_done_callback(receive_tasks.discard)
 
     @pc.on("connectionstatechange")
     async def on_state_change() -> None:
         logger.info("WebRTC peer state: %s", pc.connectionState)
         if pc.connectionState in ("failed", "closed", "disconnected"):
-            tts.remove_listener(tts_track)
-            _peer_connections.discard(pc)
-
+            await _cleanup_peer()
 
     try:
         await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp, type=sdp_type))
@@ -275,15 +360,14 @@ async def create_answer(
         )
         return {"sdp": local.sdp, "type": local.type}
     except Exception:
-        tts.remove_listener(tts_track)
-        _peer_connections.discard(pc)
-        await pc.close()
+        await _cleanup_peer()
         logger.exception("Failed to negotiate WebRTC offer/answer.")
         raise
 
 
 async def close_all() -> None:
-    """Close every active peer connection."""
-    for pc in list(_peer_connections):
-        await pc.close()
+    """Close every active peer connection resiliently."""
+    peers = list(_peer_connections)
     _peer_connections.clear()
+    if peers:
+        await asyncio.gather(*(pc.close() for pc in peers), return_exceptions=True)

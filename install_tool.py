@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from rich.console import Console
 from rich.panel import Panel
@@ -18,70 +21,95 @@ from rich.prompt import Confirm, Prompt
 from rich.table import Table
 from rich.text import Text
 
-from constants import GITHUB_PERSONAL_ACCESS_TOKEN, MCP_CONFIG_PATH
+from constants import (
+    DUCKDUCKGO_SEARCH_ENABLED,
+    FILLER_PHRASES_ENABLED,
+    MCP_CONFIG_PATH,
+)
 from services.tools import ToolManager
 
 console = Console()
 
-# Curated MCP Presets
+# Curated MCP Presets (pinned versions; secrets resolved from .env at runtime)
 PRESETS: dict[str, dict[str, Any]] = {
     "fetch": {
         "title": "Web Fetch & HTML to Markdown Reader",
         "description": "Enables the assistant to read static web pages and extract markdown content.",
         "command": "uvx",
-        "args": ["mcp-server-fetch"],
+        "args": ["mcp-server-fetch==2026.11.27"],
         "env": {},
     },
     "sqlite": {
         "title": "SQLite Database Explorer",
         "description": "Allows the assistant to query and inspect SQLite database tables.",
         "command": "uvx",
-        "args": ["mcp-server-sqlite", "--db-path", "data.db"],
+        "args": ["mcp-server-sqlite==2025.4.25", "--db-path", "data.db"],
         "env": {},
     },
     "time": {
         "title": "Time & Timezone Tool",
         "description": "Provides local time, UTC time, and timezone conversion capabilities.",
         "command": "uvx",
-        "args": ["mcp-server-time"],
+        "args": ["mcp-server-time==2026.11.27"],
         "env": {},
     },
     "filesystem": {
         "title": "Local Filesystem Access",
-        "description": "Allows the assistant to read, list, and examine files in allowed directories.",
+        "description": "Allows the assistant to read, list, and examine files in a dedicated sandboxed directory.",
         "command": "npx",
-        "args": ["-y", "@modelcontextprotocol/server-filesystem", "."],
+        "args": ["-y", "@modelcontextprotocol/server-filesystem@2.4.1", "./shared_files"],
         "env": {},
     },
     "memory": {
         "title": "Knowledge Graph Memory",
         "description": "Enables long-term persistent entity memory across conversations.",
         "command": "npx",
-        "args": ["-y", "@modelcontextprotocol/server-memory"],
+        "args": ["-y", "@modelcontextprotocol/server-memory@2.2.2"],
         "env": {},
     },
     "github": {
         "title": "GitHub Integration",
-        "description": "Allows inspecting repositories, issues, and pull requests via GitHub token.",
+        "description": "Allows inspecting repositories, issues, and pull requests via GitHub token (set in .env).",
         "command": "npx",
-        "args": ["-y", "@modelcontextprotocol/server-github"],
-        "env": {"GITHUB_PERSONAL_ACCESS_TOKEN": GITHUB_PERSONAL_ACCESS_TOKEN},
+        "args": ["-y", "@modelcontextprotocol/server-github@2025.4.8"],
+        "env": {"GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_PERSONAL_ACCESS_TOKEN}"},
     },
     "puppeteer": {
         "title": "Headless Browser Automation (Puppeteer)",
         "description": "Allows interacting with dynamic web pages, taking screenshots, and clicking.",
         "command": "npx",
-        "args": ["-y", "@modelcontextprotocol/server-puppeteer"],
+        "args": ["-y", "@modelcontextprotocol/server-puppeteer@2025.5.12"],
         "env": {},
     },
     "weather": {
         "title": "Live Weather & Forecasts (Open-Meteo)",
         "description": "Fetches current temperature, forecasts, and weather conditions worldwide without API keys.",
         "command": "uvx",
-        "args": ["chuk-mcp-open-meteo"],
+        "args": ["chuk-mcp-open-meteo==1.2.1"],
         "env": {},
     },
 }
+
+
+def _validate_http_url(url: str) -> str:
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Invalid URL (must use http:// or https://): {url!r}")
+    return url
+
+
+def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _print_header() -> None:
@@ -127,8 +155,9 @@ def list_tools(manager: ToolManager) -> None:
     console.print(table)
 
     # Show built-in DuckDuckGo Search status
+    ddg_state = "[bright_white]Active[/]" if DUCKDUCKGO_SEARCH_ENABLED else "[yellow]Disabled[/]"
     ddg_panel = Panel(
-        "[bold green]✓ DuckDuckGo Search Fallback:[/] [bright_white]Active[/]\n"
+        f"[bold green]✓ DuckDuckGo Search Fallback:[/] {ddg_state}\n"
         "[dim]Whenever a requested tool is not installed or when general web information is needed, "
         "the assistant automatically searches DuckDuckGo.[/dim]",
         border_style="green",
@@ -137,8 +166,13 @@ def list_tools(manager: ToolManager) -> None:
     console.print(ddg_panel)
 
     # Show Emotional Filler Phrases status
+    phrase_state = (
+        "[bright_white]Active (Synthesized on the go)[/]"
+        if FILLER_PHRASES_ENABLED
+        else "[yellow]Disabled[/]"
+    )
     phrase_panel = Panel(
-        "[bold magenta]✓ Emotional Filler Phrases:[/] [bright_white]Active (Synthesized on the go)[/]\n"
+        f"[bold magenta]✓ Emotional Filler Phrases:[/] {phrase_state}\n"
         "[dim]Plays conversational emotional speech fillers ('Hmm, let me search that...', 'Uhh, checking...') "
         "on the go using the active voice model and TTS pipeline while tools execute in parallel.[/dim]",
         border_style="magenta",
@@ -162,13 +196,26 @@ def install_preset(manager: ToolManager, preset_key: str) -> None:
     args = list(preset["args"])
     env = dict(preset["env"])
 
-    # If preset requires additional configuration (e.g. GitHub token)
+    # For filesystem preset, prompt for an explicit sandboxed directory instead of repo root
+    if preset_key == "filesystem" and sys.stdin is not None and sys.stdin.isatty():
+        allowed_dir = Prompt.ask(
+            "Enter allowed directory for filesystem MCP server (avoid repo root with .env)",
+            default="./shared_files",
+        ).strip()
+        if allowed_dir:
+            args[-1] = allowed_dir
+
+    # Keep secrets out of git-tracked mcp_servers.json; reference env var placeholder instead
     if "GITHUB_PERSONAL_ACCESS_TOKEN" in env:
-        token = Prompt.ask("Enter your GitHub Personal Access Token (or leave blank to skip)", default="")
-        if token:
-            env["GITHUB_PERSONAL_ACCESS_TOKEN"] = token
-        else:
-            del env["GITHUB_PERSONAL_ACCESS_TOKEN"]
+        if not os.getenv("GITHUB_PERSONAL_ACCESS_TOKEN") and sys.stdin is not None and sys.stdin.isatty():
+            token = Prompt.ask(
+                "Enter your GitHub Personal Access Token (stored in session env only; set in .env to persist)",
+                default="",
+                password=True,
+            ).strip()
+            if token:
+                os.environ["GITHUB_PERSONAL_ACCESS_TOKEN"] = token
+        env["GITHUB_PERSONAL_ACCESS_TOKEN"] = "${GITHUB_PERSONAL_ACCESS_TOKEN}"
 
     with console.status(f"[bold cyan]Connecting to '{preset_key}' MCP server and querying tools...[/bold cyan]", spinner="dots"):
         try:
@@ -200,16 +247,22 @@ def install_custom(manager: ToolManager) -> None:
 
     if mode == "stdio":
         command = Prompt.ask("Executable command (e.g., 'uvx', 'npx', 'python', 'node')").strip()
-        args_raw = Prompt.ask("Arguments (space-separated, e.g. 'mcp-server-sqlite --db-path ./app.db')", default="").strip()
-        args = args_raw.split() if args_raw else []
+        args_raw = Prompt.ask("Arguments (shell-quoted, e.g. 'mcp-server-sqlite --db-path \"./my app.db\"')", default="").strip()
+        try:
+            args = shlex.split(args_raw) if args_raw else []
+        except ValueError as exc:
+            console.print(f"[bold red]Invalid arguments syntax:[/bold red] {exc}")
+            return
 
-        env_raw = Prompt.ask("Environment variables (key=value, comma-separated, optional)", default="").strip()
+        env_raw = Prompt.ask("Environment variables (key=value, semicolon-separated, optional)", default="").strip()
         env: dict[str, str] = {}
         if env_raw:
-            for item in env_raw.split(","):
+            sep = ";" if ";" in env_raw else ","
+            for item in env_raw.split(sep):
                 if "=" in item:
                     k, v = item.split("=", 1)
-                    env[k.strip()] = v.strip()
+                    if k.strip():
+                        env[k.strip()] = v.strip()
 
         with console.status(f"[bold cyan]Connecting to '{name}' and validating tools...[/bold cyan]", spinner="dots"):
             try:
@@ -220,19 +273,25 @@ def install_custom(manager: ToolManager) -> None:
                 console.print(f"[bold red]Failed to connect to MCP server '{name}':[/bold red] {exc}")
                 save_anyway = Confirm.ask("Do you want to save the configuration anyway?", default=False)
                 if save_anyway:
-                    # Write to config without validating
-                    manager.config_path.parent.mkdir(parents=True, exist_ok=True)
-                    data = {}
+                    data: dict[str, Any] = {}
                     if manager.config_path.exists():
                         try:
                             data = json.loads(manager.config_path.read_text(encoding="utf-8"))
-                        except Exception:
-                            data = {}
+                        except json.JSONDecodeError as parse_exc:
+                            console.print(
+                                f"[bold red]Refusing to overwrite corrupt config {manager.config_path}: {parse_exc}[/bold red]"
+                            )
+                            return
                     data.setdefault("mcpServers", {})[name] = {"command": command, "args": args, "env": env}
-                    manager.config_path.write_text(json.dumps(data, indent=2))
+                    _write_json_atomic(manager.config_path, data)
                     console.print(f"[yellow]Configuration for '{name}' saved to {manager.config_path}.[/yellow]")
     else:
         url = Prompt.ask("Enter SSE URL (e.g. 'http://localhost:8000/sse')").strip()
+        try:
+            _validate_http_url(url)
+        except ValueError as exc:
+            console.print(f"[bold red]{exc}[/bold red]")
+            return
         with console.status(f"[bold cyan]Connecting to '{name}' at {url}...[/bold cyan]", spinner="dots"):
             try:
                 tools = manager.add_server(name=name, url=url)
@@ -377,26 +436,30 @@ def main() -> None:
 
     if args.preview_phrases:
         preview_phrases()
-    elif args.list:
-        list_tools(manager)
-
-    elif args.preset:
+    if args.preset:
         install_preset(manager, args.preset)
-    elif args.add:
-        if args.url:
-            manager.add_server(name=args.add, url=args.url)
-            console.print(f"[bold green]✓ Registered SSE MCP server '{args.add}' successfully.[/bold green]")
-        elif args.command:
-            tools = manager.add_server(name=args.add, command=args.command, args=args.args)
-            console.print(f"[bold green]✓ Installed MCP server '{args.add}' with tools: {tools}[/bold green]")
-        else:
-            console.print("[bold red]Error: --command or --url required when using --add.[/bold red]")
+    if args.add:
+        try:
+            if args.url:
+                _validate_http_url(args.url)
+                manager.add_server(name=args.add, url=args.url)
+                console.print(f"[bold green]✓ Registered SSE MCP server '{args.add}' successfully.[/bold green]")
+            elif args.command:
+                tools = manager.add_server(name=args.add, command=args.command, args=args.args)
+                console.print(f"[bold green]✓ Installed MCP server '{args.add}' with tools: {tools}[/bold green]")
+            else:
+                console.print("[bold red]Error: --command or --url required when using --add.[/bold red]")
+                sys.exit(1)
+        except Exception as exc:
+            console.print(f"[bold red]Failed to add MCP server '{args.add}':[/bold red] {exc}")
             sys.exit(1)
-    elif args.remove:
+    if args.remove:
         remove_tool(manager, args.remove)
-    elif args.test:
+    if args.list:
+        list_tools(manager)
+    if args.test:
         test_tool(manager, args.test)
-    elif args.test_search:
+    if args.test_search:
         test_search(manager, args.test_search)
 
 

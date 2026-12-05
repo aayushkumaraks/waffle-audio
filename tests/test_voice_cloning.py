@@ -48,12 +48,18 @@ class TestVoiceCloning(unittest.TestCase):
         self.assertEqual(resolve_voice_spec("   "), POCKET_TTS_DEFAULT_VOICE)
 
     def test_resolve_voice_spec_direct_file(self) -> None:
-        """Direct file path should resolve to its absolute path."""
+        """Direct file path should resolve only when allow_external_path=True and block traversal."""
         with tempfile.TemporaryDirectory() as tmp_dir:
             voice_file = Path(tmp_dir) / "custom.safetensors"
             voice_file.write_text("fake")
 
-            resolved = resolve_voice_spec(str(voice_file))
+            with self.assertRaises(ValueError):
+                resolve_voice_spec(str(voice_file))
+
+            with self.assertRaises(ValueError):
+                resolve_voice_spec("../../etc/passwd")
+
+            resolved = resolve_voice_spec(str(voice_file), allow_external_path=True)
             self.assertEqual(resolved, str(voice_file.resolve()))
 
     def test_resolve_voice_spec_from_cloned_voices_dir(self) -> None:

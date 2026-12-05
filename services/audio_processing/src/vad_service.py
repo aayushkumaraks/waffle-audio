@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import logging
+import threading
 from collections import deque
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Callable, Protocol
 
 import numpy as np
 import numpy.typing as npt
+
+logger = logging.getLogger(__name__)
 
 AudioBuffer = npt.NDArray[np.float32]
 
@@ -117,126 +121,139 @@ class VADService:
         self._in_speech = False
         self._started = False
         self._listeners: list[VADListener | Callable[[bool], None]] = []
+        self._lock = threading.RLock()
 
     def add_listener(self, listener: VADListener | Callable[[bool], None]) -> None:
         """Register a listener for speech activity start/end events."""
-        if listener not in self._listeners:
-            self._listeners.append(listener)
+        with self._lock:
+            if listener not in self._listeners:
+                self._listeners.append(listener)
 
     def remove_listener(self, listener: VADListener | Callable[[bool], None]) -> None:
         """Unregister a speech activity listener."""
-        if listener in self._listeners:
-            self._listeners.remove(listener)
+        with self._lock:
+            if listener in self._listeners:
+                self._listeners.remove(listener)
+
+    def _snapshot_listeners(self) -> tuple[VADListener | Callable[[bool], None], ...]:
+        with self._lock:
+            return tuple(self._listeners)
 
     def _dispatch_speech_started(self) -> None:
-        for listener in tuple(self._listeners):
+        for listener in self._snapshot_listeners():
             try:
                 if hasattr(listener, "on_speech_started"):
                     listener.on_speech_started()
                 elif callable(listener):
                     listener(True)
             except Exception:
-                pass
+                logger.exception("Error in VAD listener on_speech_started.")
 
     def _dispatch_speech_ended(self) -> None:
-        for listener in tuple(self._listeners):
+        for listener in self._snapshot_listeners():
             try:
                 if hasattr(listener, "on_speech_ended"):
                     listener.on_speech_ended()
                 elif callable(listener):
                     listener(False)
             except Exception:
-                pass
+                logger.exception("Error in VAD listener on_speech_ended.")
 
     @property
     def is_speech(self) -> bool:
-        return self._in_speech
+        with self._lock:
+            return self._in_speech
 
     def start(self) -> None:
-        if self._started:
-            return
+        with self._lock:
+            if self._started:
+                return
 
-        if self._backend is None and self._config.enabled:
-            self._backend = SileroVADBackend(self._config)
+            if self._backend is None and self._config.enabled:
+                self._backend = SileroVADBackend(self._config)
 
-        self._reset_stream_state()
-        self._started = True
+            self._reset_stream_state()
+            self._started = True
 
     def stop(self) -> None:
-        if not self._started:
-            return
+        with self._lock:
+            if not self._started:
+                return
 
-        self._reset_stream_state()
-        self._started = False
+            self._reset_stream_state()
+            self._started = False
 
     def reset(self) -> None:
         """Reset VAD state without unloading the model."""
-        self._require_started()
-        self._reset_stream_state()
+        with self._lock:
+            self._require_started()
+            self._reset_stream_state()
 
     def process(
         self,
         audio: AudioBuffer,
         sample_rate: int,
     ) -> AudioBuffer:
-        """Return only audio accepted by the VAD.
+        """Return only audio accepted by the VAD."""
+        events_to_dispatch: list[bool] = []
+        with self._lock:
+            self._require_started()
 
-        Input may contain arbitrary chunk sizes. Silero receives its required
-        512-sample frames internally, while the returned audio remains
-        float32 mono at the configured sample rate.
-        """
-        self._require_started()
+            audio = np.asarray(audio, dtype=np.float32).reshape(-1)
 
-        audio = np.asarray(audio, dtype=np.float32).reshape(-1)
+            if sample_rate != self._config.sample_rate:
+                raise ValueError(
+                    f"VAD expects {self._config.sample_rate} Hz audio, "
+                    f"received {sample_rate} Hz."
+                )
 
-        if sample_rate != self._config.sample_rate:
-            raise ValueError(
-                f"VAD expects {self._config.sample_rate} Hz audio, "
-                f"received {sample_rate} Hz."
+            if not self._config.enabled:
+                return audio.copy()
+
+            if audio.size == 0:
+                return np.empty(0, dtype=np.float32)
+
+            self._input_buffer = np.concatenate((self._input_buffer, audio))
+
+            output: list[AudioBuffer] = []
+            frame_size = self._config.frame_samples
+
+            while self._input_buffer.size >= frame_size:
+                frame = self._input_buffer[:frame_size]
+                self._input_buffer = self._input_buffer[frame_size:]
+
+                event = self._backend.process(frame)  # type: ignore[union-attr]
+
+                if self._in_speech:
+                    output.append(frame.copy())
+
+                    if event is not None and "end" in event:
+                        self._in_speech = False
+                        self._pre_roll.clear()
+                        events_to_dispatch.append(False)
+                    continue
+
+                self._pre_roll.append(frame.copy())
+
+                if event is not None and "start" in event:
+                    output.extend(self._pre_roll)
+                    self._pre_roll.clear()
+                    self._in_speech = True
+                    events_to_dispatch.append(True)
+
+            result = (
+                np.concatenate(output).astype(np.float32, copy=False)
+                if output
+                else np.empty(0, dtype=np.float32)
             )
 
-        if not self._config.enabled:
-            return audio.copy()
-
-        if audio.size == 0:
-            return np.empty(0, dtype=np.float32)
-
-        self._input_buffer = np.concatenate((self._input_buffer, audio))
-
-        output: list[AudioBuffer] = []
-        frame_size = self._config.frame_samples
-
-        while self._input_buffer.size >= frame_size:
-            frame = self._input_buffer[:frame_size]
-            self._input_buffer = self._input_buffer[frame_size:]
-
-            event = self._backend.process(frame)  # type: ignore[union-attr]
-
-            if self._in_speech:
-                # Keep passing audio through while speech is active. This
-                # includes the silence that causes Silero to emit "end".
-                output.append(frame.copy())
-
-                if event is not None and "end" in event:
-                    self._in_speech = False
-                    self._pre_roll.clear()
-                    self._dispatch_speech_ended()
-                continue
-
-            # We are idle: retain a small amount of audio in case speech
-            # begins during the current frame.
-            self._pre_roll.append(frame.copy())
-
-            if event is not None and "start" in event:
-                output.extend(self._pre_roll)
-                self._pre_roll.clear()
-                self._in_speech = True
+        for started in events_to_dispatch:
+            if started:
                 self._dispatch_speech_started()
+            else:
+                self._dispatch_speech_ended()
 
-        if not output:
-            return np.empty(0, dtype=np.float32)
-
-        return np.concatenate(output).astype(np.float32, copy=False)
+        return result
 
     def _pre_roll_capacity(self) -> int:
         return max(

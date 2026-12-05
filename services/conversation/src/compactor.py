@@ -56,11 +56,18 @@ class ContextCompactor:
         self._lock = threading.Lock()
         self._abort_event = threading.Event()
         self._is_compacting = False
-        self._last_compaction_time: float = 0.0
+        self._active_client: httpx.Client | None = None
 
     def abort(self) -> None:
-        """Signal immediate abort of running compaction to yield all compute to live turns."""
+        """Signal immediate abort of running compaction and close any active HTTP request."""
         self._abort_event.set()
+        with self._lock:
+            client = self._active_client
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
 
     @property
     def is_compacting(self) -> bool:
@@ -167,9 +174,8 @@ class ContextCompactor:
             )
             compacted_history = [summary_message] + list(preserve)
 
-            self._last_compaction_time = time.perf_counter()
             if is_benchmark_enabled():
-                t_dur = self._last_compaction_time - t_start
+                t_dur = time.perf_counter() - t_start
                 logger.info(
                     "[COMPACTOR BENCHMARK] Context compaction finished in %.3fs: %d messages compacted into %d chars (preserved %d turns).",
                     t_dur,
@@ -230,13 +236,19 @@ class ContextCompactor:
         if self._abort_event.is_set():
             return ""
 
+        bounded_dialogue = dialogue[-6000:] if len(dialogue) > 6000 else dialogue
         prompt = (
             "Summarize the key facts, user preferences, names, and topics from this prior conversation "
             "into 1-2 concise, factual sentences. Do not use markdown, bullets, or pleasantries.\n\n"
-            f"Conversation:\n{dialogue}"
+            f"Conversation:\n{bounded_dialogue}"
         )
 
-        with httpx.Client(base_url=self.base_url, timeout=self.timeout) as client:
+        client = httpx.Client(base_url=self.base_url, timeout=self.timeout)
+        with self._lock:
+            self._active_client = client
+        try:
+            if self._abort_event.is_set():
+                return ""
             resp = client.post(
                 "/api/chat",
                 json={
@@ -256,6 +268,13 @@ class ContextCompactor:
             # Clean any stray formatting or conversational tags
             content = re.sub(r"^(here is a summary:?|summary:?)\s*", "", content, flags=re.I)
             return content.strip()
+        finally:
+            with self._lock:
+                self._active_client = None
+            try:
+                client.close()
+            except Exception:
+                pass
 
     def _heuristic_summarizer(self, messages: Sequence[Message]) -> str:
         """Fast, robust keyword and topic extraction when the LLM is busy or unreachable."""

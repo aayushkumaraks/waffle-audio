@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import deque
 from typing import Literal
 
 from rich.align import Align
 from rich.console import Console
 from rich.layout import Layout
+from rich.markup import escape as escape_markup
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -15,16 +17,17 @@ from rich.text import Text
 from services.audio.src import AudioPlaybackListener
 from services.llm.src import LLMListener
 from services.stt.src import STTListener
-from .benchmark import BenchmarkTracker, get_benchmark_tracker
+from .benchmark import (
+    BenchmarkTracker,
+    README_TARGET_E2E,
+    README_TARGET_FIRST_TOKEN,
+    README_TARGET_GATE,
+    README_TARGET_LLM_FULL,
+    README_TARGET_TTS_FIRST,
+    get_benchmark_tracker,
+)
 
 StatusType = Literal["READY", "LISTENING", "PROCESSING"]
-
-# Targets defined in README.md benchmarks (based on warm turn measurements)
-README_TARGET_GATE = 0.40          # Sentence gate wait (0.4s complete to ~1.4s trailing)
-README_TARGET_FIRST_TOKEN = 0.45    # LLM first token
-README_TARGET_LLM_FULL = 1.47       # LLM full reply
-README_TARGET_TTS_FIRST = 1.82      # Pocket TTS opening sentence synthesis
-README_TARGET_E2E = 2.10           # End-to-end latency (speech end to sound from speaker)
 
 
 def _format_diff(observed: float, target: float) -> str:
@@ -59,7 +62,7 @@ class ConversationUI(STTListener, LLMListener, AudioPlaybackListener):
             self._benchmark_tracker = get_benchmark_tracker(enabled=benchmark_enabled)
         self._lock = threading.Lock()
         self._status: StatusType = "READY"
-        self._history: list[dict[str, str]] = []
+        self._history: deque[dict[str, str]] = deque(maxlen=200)
         self._current_user: str = ""
         self._current_assistant: str = ""
         self._pending_user_turn: str = ""
@@ -67,9 +70,8 @@ class ConversationUI(STTListener, LLMListener, AudioPlaybackListener):
         self._llm_generated_text: str = ""
         self._is_generating: bool = False
         self._active_tool: str | None = None
-        self._active_tool_args: dict | None = None
+        self._active_tools: dict[str, tuple[dict, float]] = {}
         self._active_phrase: str | None = None
-        self._t_tool_start: float | None = None
 
         # Latency tracking timestamps
         self._t_speech_start: float | None = None
@@ -80,9 +82,8 @@ class ConversationUI(STTListener, LLMListener, AudioPlaybackListener):
         self._t_playback_start: float | None = None
         self._t_playback_end: float | None = None
 
-
         self._latest_benchmark: dict | None = None
-        self._benchmarks: list[dict] = []
+        self._benchmarks: deque[dict] = deque(maxlen=200)
 
         # ASCII animation frames
         self._wave_frames = [
@@ -138,13 +139,9 @@ class ConversationUI(STTListener, LLMListener, AudioPlaybackListener):
         """Called by the main loop to reconcile status when audio is playing or done."""
         with self._lock:
             if is_playing or self._is_generating:
-                self._status = "PROCESSING"
-            elif not self._is_generating and not is_playing and self._status == "PROCESSING":
-                if self._current_assistant:
-                    self._history.append(
-                        {"role": "assistant", "text": self._current_assistant.strip()}
-                    )
-                    self._current_assistant = ""
+                if self._status != "LISTENING":
+                    self._status = "PROCESSING"
+            elif self._status == "PROCESSING":
                 self._status = "READY"
 
     # ------------------------------------------------------------------
@@ -258,12 +255,11 @@ class ConversationUI(STTListener, LLMListener, AudioPlaybackListener):
     ) -> None:
         with self._lock:
             self._active_tool = tool_name
-            self._active_tool_args = arguments
+            self._active_tools[tool_name] = (dict(arguments or {}), time.perf_counter())
             self._active_phrase = phrase
             self._status = "PROCESSING"
-            self._t_tool_start = time.perf_counter()
-            if phrase:
-                self._benchmark_tracker.record_filler_phrase(phrase)
+        if phrase:
+            self._benchmark_tracker.record_filler_phrase(phrase)
 
     def on_tool_completed(
         self,
@@ -273,28 +269,29 @@ class ConversationUI(STTListener, LLMListener, AudioPlaybackListener):
         fallback: bool = False,
         server: str = "mcp",
     ) -> None:
+        result_str = str(result or "")
         with self._lock:
-            self._active_tool = None
-            args = self._active_tool_args or {}
-            self._active_tool_args = None
+            args, t_start = self._active_tools.pop(tool_name, ({}, None))
+            if self._active_tool == tool_name:
+                self._active_tool = next(iter(self._active_tools), None)
             self._active_phrase = None
-            now = time.perf_counter()
-            tool_dur = duration if duration > 0.0 else ((now - self._t_tool_start) if self._t_tool_start else 0.0)
-            status = "ERROR" if ("error" in result.lower() and "no error" not in result.lower()) else "SUCCESS"
-            self._benchmark_tracker.record_tool_execution(
-                name=tool_name,
-                arguments=args,
-                duration=tool_dur,
-                fallback=fallback,
-                server=server,
-                status=status,
-                result_len=len(result),
-                result_preview=result[:120] if result else "",
-            )
+        now = time.perf_counter()
+        tool_dur = duration if duration > 0.0 else ((now - t_start) if t_start else 0.0)
+        result_lower = result_str.lower()
+        status = "ERROR" if ("error" in result_lower and "no error" not in result_lower) else "SUCCESS"
+        self._benchmark_tracker.record_tool_execution(
+            name=tool_name,
+            arguments=args,
+            duration=tool_dur,
+            fallback=fallback,
+            server=server,
+            status=status,
+            result_len=len(result_str),
+            result_preview=result_str[:120],
+        )
 
     def record_followup_llm(self, first_token_dur: float, full_dur: float) -> None:
-        with self._lock:
-            self._benchmark_tracker.record_followup_llm(first_token_dur, full_dur)
+        self._benchmark_tracker.record_followup_llm(first_token_dur, full_dur)
 
     # ------------------------------------------------------------------
     # Audio Playback Listener callbacks
@@ -313,6 +310,7 @@ class ConversationUI(STTListener, LLMListener, AudioPlaybackListener):
             self._current_assistant = text
 
     def on_playback_completed(self) -> None:
+        bm_payload: dict | None = None
         with self._lock:
             if self._is_generating:
                 # Playback drained while the LLM is still streaming the next
@@ -324,7 +322,7 @@ class ConversationUI(STTListener, LLMListener, AudioPlaybackListener):
             if full_text:
                 self._history.append({"role": "assistant", "text": full_text})
 
-                # Record benchmark metrics only if real playback occurred
+                # Snapshot timing data for benchmark recording outside self._lock
                 if self._t_playback_start is not None:
                     last_user_text = (
                         self._history[-2]["text"] if len(self._history) >= 2 else "Unknown"
@@ -351,19 +349,7 @@ class ConversationUI(STTListener, LLMListener, AudioPlaybackListener):
                         else 0.0
                     )
 
-                    metric = self._benchmark_tracker.record_turn(
-                        user_text=last_user_text,
-                        assistant_text=full_text,
-                        gate_dur=gate_dur,
-                        first_token_dur=first_tok_dur,
-                        full_llm_dur=llm_full_dur,
-                        tts_first_dur=tts_first_dur,
-                        e2e_dur=e2e_dur,
-                        total_dur=total_dur,
-                        speech_duration=speech_dur,
-                    )
-
-                    benchmark = {
+                    bm_payload = {
                         "user_text": last_user_text,
                         "assistant_text": full_text,
                         "gate_dur": gate_dur,
@@ -372,22 +358,8 @@ class ConversationUI(STTListener, LLMListener, AudioPlaybackListener):
                         "tts_first_dur": tts_first_dur,
                         "e2e_dur": e2e_dur,
                         "total_dur": total_dur,
-                        "turn_type": metric.turn_type,
-                        "total_tool_dur": metric.total_tool_dur,
-                        "tools": [
-                            {
-                                "name": t.name,
-                                "duration": t.duration,
-                                "fallback": t.fallback,
-                                "server": t.server,
-                                "status": t.status,
-                            }
-                            for t in metric.tools
-                        ],
-                        "filler_phrase": metric.filler_phrase,
+                        "speech_duration": speech_dur,
                     }
-                    self._latest_benchmark = benchmark
-                    self._benchmarks.append(benchmark)
 
             self._current_assistant = ""
             self._llm_generated_text = ""
@@ -398,6 +370,36 @@ class ConversationUI(STTListener, LLMListener, AudioPlaybackListener):
             self._pending_user_turn = ""
             self._current_user = ""
             self._status = "READY"
+
+        # Perform disk benchmark logging outside self._lock so render loop never stalls
+        if bm_payload is not None:
+            metric = self._benchmark_tracker.record_turn(**bm_payload)
+            benchmark = {
+                "user_text": bm_payload["user_text"],
+                "assistant_text": bm_payload["assistant_text"],
+                "gate_dur": bm_payload["gate_dur"],
+                "first_token_dur": bm_payload["first_token_dur"],
+                "full_llm_dur": bm_payload["full_llm_dur"],
+                "tts_first_dur": bm_payload["tts_first_dur"],
+                "e2e_dur": bm_payload["e2e_dur"],
+                "total_dur": bm_payload["total_dur"],
+                "turn_type": metric.turn_type,
+                "total_tool_dur": metric.total_tool_dur,
+                "tools": [
+                    {
+                        "name": t.name,
+                        "duration": t.duration,
+                        "fallback": t.fallback,
+                        "server": t.server,
+                        "status": t.status,
+                    }
+                    for t in metric.tools
+                ],
+                "filler_phrase": metric.filler_phrase,
+            }
+            with self._lock:
+                self._latest_benchmark = benchmark
+                self._benchmarks.append(benchmark)
 
     def on_barge_in(self) -> None:
         """Called when the user interrupts the assistant mid-response.
@@ -477,8 +479,9 @@ class ConversationUI(STTListener, LLMListener, AudioPlaybackListener):
         layout["title"].update(Panel(title_text, border_style="blue", padding=(0, 1)))
 
         # --- Right Header: Status box (Pinned Top-Right Corner) ---
+        safe_assistant_name = escape_markup(assistant_name)
         if status == "READY":
-            ready_sub = f"Say 'Hey {assistant_name}'..." if trigger_mode else "Awaiting speech..."
+            ready_sub = f"Say 'Hey {safe_assistant_name}'..." if trigger_mode else "Awaiting speech..."
             status_panel = Panel(
                 Align.center(
                     Text.from_markup(
@@ -504,9 +507,9 @@ class ConversationUI(STTListener, LLMListener, AudioPlaybackListener):
             )
         else:  # PROCESSING
             if active_phrase:
-                subtext = f"[bold magenta]⚡ {active_phrase}[/]"
+                subtext = f"[bold magenta]⚡ {escape_markup(active_phrase)}[/]"
             elif active_tool:
-                subtext = f"[bold magenta]⚡ {active_tool}[/]"
+                subtext = f"[bold magenta]⚡ {escape_markup(active_tool)}[/]"
             else:
                 subtext = "[bold yellow]Thinking & speaking[/]"
 

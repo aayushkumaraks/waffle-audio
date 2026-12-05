@@ -81,12 +81,13 @@ class ConversationManager(LLMListener):
         )
         self._chunker = ClauseChunker()
         self._partial_reply = ""
-        self._tool_args: dict[str, dict] = {}
+        self._tool_args: dict[str, list[dict]] = {}
         self._tool_notes: list[str] = []
 
         self._started = False
         self._pending_generation = False
-        self._state_lock = threading.Lock()
+        self._state_lock = threading.RLock()
+        self._compaction_base_snapshot: list[Message] = []
 
     def start(self) -> None:
         """Start listening for conversation events."""
@@ -108,6 +109,7 @@ class ConversationManager(LLMListener):
             return
 
         self._gate.cancel()
+        self._compactor.abort()
         self._stt.remove_listener(self._stt_listener)
         self._llm.remove_listener(self)
 
@@ -117,16 +119,23 @@ class ConversationManager(LLMListener):
 
     def reset(self) -> None:
         """Clear the current conversation history."""
-
-        self._history.clear()
+        with self._state_lock:
+            self._history.clear()
+            self._compaction_base_snapshot.clear()
 
         logger.info("Conversation history cleared.")
 
     @property
     def history(self) -> list[Message]:
         """Returns a copy of the conversation history."""
+        with self._state_lock:
+            return self._history.copy()
 
-        return self._history.copy()
+    @property
+    def is_generating(self) -> bool:
+        """Thread-safe indicator of whether an LLM response is currently in progress."""
+        with self._state_lock:
+            return self._pending_generation
 
     def submit_user_text(self, text: str) -> None:
         """Submit a finalized user utterance to the conversation pipeline."""
@@ -194,9 +203,11 @@ class ConversationManager(LLMListener):
             return True
 
         # 2. Check if within active conversation follow-up grace window
+        with self._state_lock:
+            last_turn_time = self._last_assistant_turn_time
         if (
-            self._last_assistant_turn_time > 0
-            and (time.monotonic() - self._last_assistant_turn_time) <= self._follow_up_window_seconds
+            last_turn_time > 0
+            and (time.monotonic() - last_turn_time) <= self._follow_up_window_seconds
         ):
             return True
 
@@ -217,6 +228,7 @@ class ConversationManager(LLMListener):
         """Evaluate history and launch background context compaction on a separate thread if threshold is met."""
         with self._state_lock:
             history_snapshot = list(self._history)
+            self._compaction_base_snapshot = history_snapshot
 
         if self._compactor.should_compact(history_snapshot):
             self._compactor.compact_async(history_snapshot, self._on_compaction_completed)
@@ -226,13 +238,22 @@ class ConversationManager(LLMListener):
     ) -> None:
         """Callback invoked by the background compactor thread when compaction finishes."""
         with self._state_lock:
-            # Preserve any new turns that were appended during the background compaction
-            newly_arrived = (
-                self._history[original_snapshot_len:]
-                if len(self._history) > original_snapshot_len
-                else []
-            )
+            # Preserve any new turns appended during background compaction, even if _prune_history ran
+            if len(self._history) >= original_snapshot_len:
+                newly_arrived = self._history[original_snapshot_len:]
+            elif self._compaction_base_snapshot:
+                last_snap_msg = self._compaction_base_snapshot[-1]
+                idx = -1
+                for i in range(len(self._history) - 1, -1, -1):
+                    if self._history[i] == last_snap_msg:
+                        idx = i
+                        break
+                newly_arrived = self._history[idx + 1 :] if idx != -1 else list(self._history)
+            else:
+                newly_arrived = []
+
             self._history = compacted_history + newly_arrived
+            self._compaction_base_snapshot = []
             logger.info(
                 "ConversationManager history compacted: now %d message(s) (preserved %d newly arrived).",
                 len(self._history),
@@ -240,10 +261,13 @@ class ConversationManager(LLMListener):
             )
 
     def _prune_history(self) -> None:
-        """Maintain a strict sliding context window (last N turns) to keep TTFT low."""
+        """Maintain a strict sliding context window while preserving leading system summary."""
         max_messages = self._max_history_turns * 2
         if len(self._history) > max_messages:
-            self._history = self._history[-max_messages:]
+            if self._history and self._history[0].role == "system":
+                self._history = [self._history[0]] + self._history[-(max_messages - 1) :]
+            else:
+                self._history = self._history[-max_messages:]
 
     def _trigger_llm(self, text: str) -> None:
         """Called by SentenceGate once the utterance looks complete."""
@@ -262,23 +286,34 @@ class ConversationManager(LLMListener):
 
         # Yield all resources to the active user turn by aborting background compaction
         self._compactor.abort()
-        self._tool_args.clear()
-        self._tool_notes.clear()
 
-        self._history.append(
-            Message(
-                role="user",
-                content=text,
-            )
-        )
-        self._prune_history()
+        with self._state_lock:
+            self._tool_args.clear()
+            self._tool_notes.clear()
+            prev_history = list(self._history)
+            self._history.append(Message(role="user", content=text))
+            self._prune_history()
+            history_snapshot = list(self._history)
+            self._pending_generation = True
+            self._partial_reply = ""
 
         logger.info(
             "[CONVERSATION] Processing user turn (history len=%d, text len=%d): '%s'",
-            len(self._history),
+            len(history_snapshot),
             len(text),
             text,
         )
+
+        try:
+            self._llm.generate(history_snapshot)
+        except queue.Full:
+            with self._state_lock:
+                self._history = prev_history
+                self._pending_generation = False
+            logger.warning(
+                "LLM queue is full — dropping utterance: %s", text
+            )
+            return
 
         if self._on_user_turn is not None:
             try:
@@ -286,39 +321,19 @@ class ConversationManager(LLMListener):
             except Exception as exc:
                 logger.warning("Error in on_user_turn callback: %s", exc)
 
-
         logger.debug(
             "Conversation history now contains %d message(s).",
-            len(self._history),
+            len(history_snapshot),
         )
-
-        with self._state_lock:
-            self._pending_generation = True
-            self._partial_reply = ""
-        try:
-            self._llm.generate(self._history)
-        except queue.Full:
-            with self._state_lock:
-                self._pending_generation = False
-            logger.warning(
-                "LLM queue is full — dropping utterance: %s", text
-            )
 
     # ------------------------------------------------------------------
     # LLM Event Handlers & Adaptive Clause Gating
     # ------------------------------------------------------------------
 
-    @property
-    def _spoken_chars(self) -> int:
-        return self._chunker.spoken_chars
-
-    @_spoken_chars.setter
-    def _spoken_chars(self, val: int) -> None:
-        self._chunker._cursor = val
-
     def on_generation_started(self) -> None:
         logger.debug("LLM generation started.")
-        self._chunker.reset()
+        with self._state_lock:
+            self._chunker.reset()
 
     def on_generation_updated(self, text: str) -> None:
         logger.debug("LLM generation updated.")
@@ -327,8 +342,9 @@ class ConversationManager(LLMListener):
             if not self._pending_generation:
                 return
             self._partial_reply = text
+            chunks = self._chunker.process_stream(text)
 
-        for chunk in self._chunker.process_stream(text):
+        for chunk in chunks:
             self._speak(chunk)
 
     def _speak(self, text: str) -> None:
@@ -340,7 +356,8 @@ class ConversationManager(LLMListener):
     def on_tool_started(
         self, tool_name: str, arguments: dict, phrase: str | None = None
     ) -> None:
-        self._tool_args[tool_name] = arguments
+        with self._state_lock:
+            self._tool_args.setdefault(tool_name, []).append(dict(arguments or {}))
 
     def on_tool_completed(
         self,
@@ -350,9 +367,11 @@ class ConversationManager(LLMListener):
         fallback: bool = False,
         server: str = "mcp",
     ) -> None:
-        args = self._tool_args.pop(tool_name, {})
         excerpt = re.sub(r"\s+", " ", str(result or "")).strip()[:500]
-        self._tool_notes.append(f"Used {tool_name} with {args}. Result: {excerpt}")
+        with self._state_lock:
+            arg_list = self._tool_args.get(tool_name)
+            args = arg_list.pop(0) if arg_list else {}
+            self._tool_notes.append(f"Used {tool_name} with {args}. Result: {excerpt}")
 
     def on_generation_completed(self, text: str) -> None:
         with self._state_lock:
@@ -362,30 +381,32 @@ class ConversationManager(LLMListener):
                 )
                 return
             self._pending_generation = False
+            remainder = self._chunker.finalize(text)
+
+            history_text = text
+            if self._tool_notes:
+                history_text = f"(Tool context: {' | '.join(self._tool_notes)})\n{text}"
+                self._tool_notes.clear()
+            self._history.append(
+                Message(
+                    role="assistant",
+                    content=history_text,
+                )
+            )
+            self._prune_history()
+            self._last_assistant_turn_time = time.monotonic()
+            history_len = len(self._history)
 
         logger.info("LLM generation completed: %s", text)
 
-        remainder = self._chunker.finalize(text)
         if remainder:
             self._speak(remainder)
 
-        history_text = text
-        if self._tool_notes:
-            history_text = f"(Tool context: {' | '.join(self._tool_notes)})\n{text}"
-            self._tool_notes.clear()
-        self._history.append(
-            Message(
-                role="assistant",
-                content=history_text,
-            )
-        )
-        self._prune_history()
-        self._last_assistant_turn_time = time.monotonic()
         self._trigger_compaction_if_needed()
 
         logger.debug(
             "Conversation history now contains %d message(s).",
-            len(self._history),
+            history_len,
         )
 
     def barge_in(self) -> None:
@@ -397,13 +418,13 @@ class ConversationManager(LLMListener):
             self._pending_generation = False
             partial = self._partial_reply.strip()
             self._partial_reply = ""
-        self._chunker.reset()
+            self._chunker.reset()
 
-        # Keep user/assistant alternation in the LLM context: record the part
-        # of the reply that was generated before the interruption.
-        if was_pending and partial:
-            self._history.append(Message(role="assistant", content=partial))
-            self._prune_history()
+            # Keep user/assistant alternation in the LLM context: record the part
+            # of the reply that was generated before the interruption.
+            if was_pending and partial:
+                self._history.append(Message(role="assistant", content=partial))
+                self._prune_history()
 
         # Abort LLM stream if supported
         if hasattr(self._llm, "abort"):

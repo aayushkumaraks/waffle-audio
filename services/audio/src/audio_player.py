@@ -4,7 +4,7 @@ import logging
 import queue
 import threading
 from abc import ABC, abstractmethod
-from typing import Callable, TypeAlias
+from typing import Callable
 
 import numpy as np
 import sounddevice as sd
@@ -18,8 +18,6 @@ from services.tts.src.tts_types import (
 logger = logging.getLogger(__name__)
 
 _STOP = object()
-
-AudioChunk: TypeAlias = tuple[AudioBuffer, int, str]
 
 
 class AudioPlaybackListener(ABC):
@@ -51,39 +49,43 @@ class AudioPlayer(TTSListener):
     # (2048 frames is ~85 ms at 24 kHz) without cross-thread stream aborts.
     _WRITE_SLICE = 2048
 
-    def __init__(self) -> None:
-        self._playback_queue: queue.Queue[tuple | object] = queue.Queue()
+    def __init__(self, max_queue_size: int = 512) -> None:
+        self._playback_queue: queue.Queue[tuple | object] = queue.Queue(maxsize=max_queue_size)
 
         self._worker_thread: threading.Thread | None = None
 
         self._shutdown = threading.Event()
         self._playing = threading.Event()
         self._synthesizing = threading.Event()
-        self._interrupted = threading.Event()
         self._playback_listeners: list[AudioPlaybackListener] = []
         self._monitor_callbacks: list[Callable[[AudioBuffer, int], None]] = []
         self._upstream_busy: Callable[[], bool] | None = None
 
         self._state_lock = threading.Lock()
+        self._generation = 0
         self._turn_active = False
         self._accumulated_text = ""
 
     def add_playback_listener(self, listener: AudioPlaybackListener) -> None:
-        if listener not in self._playback_listeners:
-            self._playback_listeners.append(listener)
+        with self._state_lock:
+            if listener not in self._playback_listeners:
+                self._playback_listeners.append(listener)
 
     def remove_playback_listener(self, listener: AudioPlaybackListener) -> None:
-        if listener in self._playback_listeners:
-            self._playback_listeners.remove(listener)
+        with self._state_lock:
+            if listener in self._playback_listeners:
+                self._playback_listeners.remove(listener)
 
     def add_playback_monitor(self, callback: Callable[[AudioBuffer, int], None]) -> None:
         """Register a callback that receives reference audio for echo cancellation."""
-        if callback not in self._monitor_callbacks:
-            self._monitor_callbacks.append(callback)
+        with self._state_lock:
+            if callback not in self._monitor_callbacks:
+                self._monitor_callbacks.append(callback)
 
     def remove_playback_monitor(self, callback: Callable[[AudioBuffer, int], None]) -> None:
-        if callback in self._monitor_callbacks:
-            self._monitor_callbacks.remove(callback)
+        with self._state_lock:
+            if callback in self._monitor_callbacks:
+                self._monitor_callbacks.remove(callback)
 
     def set_upstream_busy(self, predicate: Callable[[], bool] | None) -> None:
         """Register a predicate reporting queued-but-not-yet-synthesized speech."""
@@ -101,24 +103,24 @@ class AudioPlayer(TTSListener):
     def interrupt(self) -> None:
         """Stop playback immediately and discard all queued audio.
 
-        Any pending queue items are purged, ongoing stream write breaks
-        within _WRITE_SLICE frames, and turn is closed without dispatching
-        on_playback_completed.
+        Uses a monotonic generation counter so interrupting never drops chunks
+        belonging to a subsequent turn.
         """
         with self._state_lock:
-            self._interrupted.set()
+            self._generation += 1
             self._turn_active = False
             self._accumulated_text = ""
-            stop_seen = False
             while True:
                 try:
                     item = self._playback_queue.get_nowait()
                 except queue.Empty:
                     break
                 if item is _STOP:
-                    stop_seen = True
-            if stop_seen:
-                self._playback_queue.put_nowait(_STOP)
+                    try:
+                        self._playback_queue.put_nowait(_STOP)
+                    except queue.Full:
+                        pass
+                    break
             self._synthesizing.clear()
 
     @property
@@ -136,23 +138,29 @@ class AudioPlayer(TTSListener):
         )
 
     def start(self) -> None:
-        self._shutdown.clear()
-
-        self._worker_thread = threading.Thread(
-            target=self._playback_worker,
-            name="audio-player-worker",
-            daemon=True,
-        )
-
-        self._worker_thread.start()
+        with self._state_lock:
+            if self._worker_thread is not None and self._worker_thread.is_alive():
+                return
+            self._shutdown.clear()
+            self._worker_thread = threading.Thread(
+                target=self._playback_worker,
+                name="audio-player-worker",
+                daemon=True,
+            )
+            self._worker_thread.start()
 
     def stop(self) -> None:
         self._shutdown.set()
+        self.interrupt()
 
-        self._playback_queue.put_nowait(_STOP)
+        try:
+            self._playback_queue.put_nowait(_STOP)
+        except queue.Full:
+            pass
 
-        if self._worker_thread is not None:
-            self._worker_thread.join(timeout=5)
+        worker = self._worker_thread
+        if worker is not None:
+            worker.join(timeout=5)
 
         self._worker_thread = None
 
@@ -165,7 +173,32 @@ class AudioPlayer(TTSListener):
         sample_rate: int,
         text: str = "",
     ) -> None:
-        self._playback_queue.put_nowait((audio, sample_rate, text))
+        with self._state_lock:
+            enqueue_gen = self._generation
+        item = (audio, sample_rate, text)
+        while not self._shutdown.is_set():
+            with self._state_lock:
+                if self._generation != enqueue_gen:
+                    return
+            try:
+                self._playback_queue.put(item, timeout=0.05)
+                # If an interrupt happened while put() was waiting, discard the stale chunk.
+                with self._state_lock:
+                    if self._generation != enqueue_gen:
+                        while True:
+                            try:
+                                popped = self._playback_queue.get_nowait()
+                            except queue.Empty:
+                                break
+                            if popped is _STOP:
+                                try:
+                                    self._playback_queue.put_nowait(_STOP)
+                                except queue.Full:
+                                    pass
+                                break
+                return
+            except queue.Full:
+                continue
 
     def on_synthesis_completed(self) -> None:
         self._synthesizing.clear()
@@ -195,8 +228,11 @@ class AudioPlayer(TTSListener):
         stream: sd.OutputStream | None = None
         stream_rate: int | None = None
         try:
-            while True:
-                item = self._playback_queue.get()
+            while not self._shutdown.is_set():
+                try:
+                    item = self._playback_queue.get(timeout=0.1)
+                except queue.Empty:
+                    continue
 
                 if item is _STOP:
                     break
@@ -208,9 +244,9 @@ class AudioPlayer(TTSListener):
                     text = ""
 
                 with self._state_lock:
-                    if self._interrupted.is_set():
-                        self._interrupted.clear()
+                    if self._shutdown.is_set():
                         continue
+                    chunk_gen = self._generation
                     self._turn_active = True
                     self._playing.set()
                     text = text.strip()
@@ -236,15 +272,17 @@ class AudioPlayer(TTSListener):
                         stream_rate = sample_rate
 
                     self._dispatch_playback_started()
-                    self._dispatch_playback_monitor(audio, sample_rate)
                     if text:
                         self._dispatch_playback_text_updated(accumulated)
 
-                    stereo = np.column_stack((audio, audio)).astype(np.float32, copy=False)
+                    mono = np.asarray(audio, dtype=np.float32).ravel()
+                    stereo = np.column_stack((mono, mono)).astype(np.float32, copy=False)
                     for start in range(0, len(stereo), self._WRITE_SLICE):
-                        if self._interrupted.is_set():
+                        if self._shutdown.is_set() or self._generation != chunk_gen:
                             break  # interrupted mid-chunk
-                        stream.write(stereo[start:start + self._WRITE_SLICE])
+                        end = start + self._WRITE_SLICE
+                        self._dispatch_playback_monitor(mono[start:end], sample_rate)
+                        stream.write(stereo[start:end])
 
                 except Exception:
                     logger.exception("Audio playback failed.")

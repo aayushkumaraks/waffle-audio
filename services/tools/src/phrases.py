@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import random
+import re
 import threading
 import time
 from typing import Any, Callable
@@ -98,31 +99,42 @@ class PhraseManager:
 
     def set_tts(self, tts: Any) -> None:
         """Register the active TTSService to synthesize phrases on the go."""
-        self._tts = tts
+        with self._lock:
+            self._tts = tts
 
     def set_speak_callback(self, callback: Callable[[str], None] | None) -> None:
         """Register a callback (e.g. tts.speak) to synthesize phrases on the go."""
-        self._speak_callback = callback
+        with self._lock:
+            self._speak_callback = callback
+
+    def interrupt_tts(self) -> None:
+        """Safely interrupt the attached TTS service if present."""
+        with self._lock:
+            tts = self._tts
+        if tts is not None and hasattr(tts, "interrupt"):
+            try:
+                tts.interrupt()
+            except Exception:
+                pass
+
+    _CATEGORY_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+        ("weather", re.compile(r"\b(weather|forecast|meteo|rain|temperature|climate)\b")),
+        ("search", re.compile(r"\b(search|duckduckgo|ddgs|google|lookup|query_web|find)\b")),
+        ("database", re.compile(r"\b(sql|sqlite|database|query_db|db|table|records)\b")),
+        ("filesystem", re.compile(r"\b(file|dir|directory|read_file|path|folder|filesystem)\b")),
+        ("time", re.compile(r"\b(time|clock|date|timezone|now)\b")),
+        ("fetch", re.compile(r"\b(fetch|url|http|curl|browser|puppeteer|webpage)\b")),
+    ]
 
     def match_category(self, tool_name: str, arguments: dict[str, Any] | None = None) -> str:
-        """Map tool name and arguments to the most accurate category."""
-        target = (tool_name or "").lower()
+        """Map tool name and arguments to the most accurate category using word boundaries."""
+        target = (tool_name or "").lower().replace("_", " ").replace("-", " ")
         args_str = " ".join(f"{k} {v}" for k, v in (arguments or {}).items()).lower()
         combined = f"{target} {args_str}"
 
-        if any(w in combined for w in ["weather", "forecast", "meteo", "rain", "temperature", "climate"]):
-            return "weather"
-        if any(w in combined for w in ["search", "duckduckgo", "ddgs", "google", "lookup", "query_web", "find"]):
-            return "search"
-        if any(w in combined for w in ["sql", "sqlite", "database", "query_db", "db", "table", "records"]):
-            return "database"
-        if any(w in combined for w in ["file", "dir", "directory", "read_file", "path", "folder", "filesystem"]):
-            return "filesystem"
-        if any(w in combined for w in ["time", "clock", "date", "timezone", "now"]):
-            return "time"
-        if any(w in combined for w in ["fetch", "url", "http", "curl", "browser", "puppeteer", "webpage"]):
-            return "fetch"
-
+        for category, pattern in self._CATEGORY_PATTERNS:
+            if pattern.search(combined):
+                return category
         return "general"
 
     def select_phrase(
@@ -168,37 +180,32 @@ class PhraseManager:
         chosen = self.select_phrase(tool_name, arguments)
         phrase_text = chosen["text"]
 
-        speak_fn = callback or self._speak_callback
-        if speak_fn is not None:
+        with self._lock:
+            speak_fn = callback or self._speak_callback
+            tts = self._tts
+
+        target_fn: Callable[[str], None] | None = speak_fn
+        target_label = "callback"
+        if target_fn is None and tts is not None and hasattr(tts, "speak"):
+            target_fn = tts.speak
+            target_label = "TTSService"
+
+        if target_fn is not None:
             try:
-                speak_fn(phrase_text)
+                target_fn(phrase_text)
                 if is_benchmark_enabled():
                     elapsed = time.perf_counter() - t_start
                     logger.info(
-                        "[FILLER BENCHMARK] Spoke filler phrase [%s / %s] '%s' for tool '%s' via callback in %.4fs",
+                        "[FILLER BENCHMARK] Spoke filler phrase [%s / %s] '%s' for tool '%s' via %s in %.4fs",
                         chosen.get("category", "general"),
                         chosen.get("emotion", "neutral"),
                         phrase_text,
                         tool_name,
+                        target_label,
                         elapsed,
                     )
             except Exception as exc:
-                logger.warning("Error dispatching filler phrase to speak callback: %s", exc)
-        elif self._tts is not None and hasattr(self._tts, "speak"):
-            try:
-                self._tts.speak(phrase_text)
-                if is_benchmark_enabled():
-                    elapsed = time.perf_counter() - t_start
-                    logger.info(
-                        "[FILLER BENCHMARK] Spoke filler phrase [%s / %s] '%s' for tool '%s' via TTSService in %.4fs",
-                        chosen.get("category", "general"),
-                        chosen.get("emotion", "neutral"),
-                        phrase_text,
-                        tool_name,
-                        elapsed,
-                    )
-            except Exception as exc:
-                logger.warning("Error dispatching filler phrase to TTSService: %s", exc)
+                logger.warning("Error dispatching filler phrase to %s: %s", target_label, exc)
         else:
             logger.debug(
                 "No TTS pipeline or speak callback attached; phrase '%s' selected but not spoken.",

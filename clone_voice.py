@@ -11,7 +11,9 @@ to the assistant.
 from __future__ import annotations
 
 import argparse
+import getpass
 import os
+import queue
 import sys
 import tempfile
 import threading
@@ -58,7 +60,7 @@ class _Spinner:
             elapsed = time.time() - start
             print(f"\r  {CYAN}{char}{RESET} {self.message} {DIM}({elapsed:4.1f}s){RESET}", end="", flush=True)
             idx += 1
-            time.sleep(0.08)
+            self._stop.wait(0.08)
 
     def __enter__(self) -> "_Spinner":
         self._thread.start()
@@ -88,7 +90,7 @@ def _check_and_prompt_hf_token() -> None:
 
     if sys.stdin is not None and sys.stdin.isatty():
         try:
-            token = input(f"\n{BOLD}Enter your Hugging Face token (leave empty to skip): {RESET}").strip()
+            token = getpass.getpass(f"\n{BOLD}Enter your Hugging Face token (hidden, leave empty to skip): {RESET}").strip()
             if token:
                 os.environ["HF_TOKEN"] = token
                 try:
@@ -96,12 +98,17 @@ def _check_and_prompt_hf_token() -> None:
                     print(f"{GREEN}✓ Logged in to Hugging Face successfully.{RESET}\n", flush=True)
                 except Exception as exc:
                     print(f"{YELLOW}Warning during login: {exc}{RESET}\n", flush=True)
-        except EOFError:
+        except (EOFError, KeyboardInterrupt):
             pass
+
+
+_MAX_RECORDING_SECONDS = 120.0
 
 
 def _record_audio_from_microphone(duration_seconds: float = 10.0, sample_rate: int = 16000) -> Path:
     """Record speech from user's microphone using non-blocking InputStream and return temporary WAV path."""
+    if not (0 < duration_seconds <= _MAX_RECORDING_SECONDS):
+        raise ValueError(f"duration_seconds must be between 0 and {_MAX_RECORDING_SECONDS}.")
     try:
         import sounddevice as sd
     except ImportError:
@@ -118,15 +125,12 @@ def _record_audio_from_microphone(duration_seconds: float = 10.0, sample_rate: i
 
     print(f"\n{GREEN}{BOLD}● RECORDING NOW... (Speak clearly into your microphone){RESET}\n", flush=True)
 
+    chunk_queue: queue.Queue[np.ndarray] = queue.Queue()
     recorded_chunks: list[np.ndarray] = []
     latest_level = 0.0
 
     def audio_callback(indata: np.ndarray, frames: int, time_info: object, status: object) -> None:
-        nonlocal latest_level
-        chunk = indata.copy()
-        recorded_chunks.append(chunk)
-        # Compute simple peak level for visual mic activity
-        latest_level = float(np.max(np.abs(chunk))) / 32768.0
+        chunk_queue.put_nowait(indata.copy())
 
     start_time = time.time()
     bar_len = 24
@@ -139,6 +143,14 @@ def _record_audio_from_microphone(duration_seconds: float = 10.0, sample_rate: i
         callback=audio_callback,
     ):
         while time.time() - start_time < duration_seconds:
+            while True:
+                try:
+                    chunk = chunk_queue.get_nowait()
+                    recorded_chunks.append(chunk)
+                    latest_level = float(np.max(np.abs(chunk))) / 32768.0
+                except queue.Empty:
+                    break
+
             elapsed = time.time() - start_time
             remaining = max(0.0, duration_seconds - elapsed)
             progress = min(1.0, elapsed / duration_seconds)
@@ -156,6 +168,12 @@ def _record_audio_from_microphone(duration_seconds: float = 10.0, sample_rate: i
                 flush=True,
             )
             time.sleep(0.08)
+
+    while True:
+        try:
+            recorded_chunks.append(chunk_queue.get_nowait())
+        except queue.Empty:
+            break
 
     bar = "█" * bar_len
     print(
@@ -176,20 +194,26 @@ def _record_audio_from_microphone(duration_seconds: float = 10.0, sample_rate: i
     wav_path = Path(temp_wav.name)
     temp_wav.close()
 
-    with wave.open(str(wav_path), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(sample_rate)
-        wf.writeframes(recording.tobytes())
+    try:
+        with wave.open(str(wav_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sample_rate)
+            wf.writeframes(recording.tobytes())
+    except Exception:
+        wav_path.unlink(missing_ok=True)
+        raise
 
     return wav_path
 
 
 def _play_wav_file(wav_path: Path) -> None:
-    """Play a WAV file through speakers cleanly with duration timeout."""
+    """Play a 16-bit PCM WAV file through speakers cleanly."""
     try:
         import sounddevice as sd
         with wave.open(str(wav_path), "rb") as wf:
+            if wf.getsampwidth() != 2:
+                raise ValueError(f"Unsupported WAV sample width: {wf.getsampwidth()} bytes (expected 2).")
             sample_rate = wf.getframerate()
             channels = wf.getnchannels()
             frames = wf.readframes(wf.getnframes())
@@ -197,10 +221,8 @@ def _play_wav_file(wav_path: Path) -> None:
             if channels > 1:
                 data = data.reshape(-1, channels)
 
-        duration = len(data) / sample_rate
         sd.play(data, samplerate=sample_rate)
-        time.sleep(duration + 0.15)
-        sd.stop()
+        sd.wait()
     except Exception as exc:
         print(f"{YELLOW}Could not play audio playback: {exc}{RESET}", flush=True)
 
@@ -235,12 +257,12 @@ def clone_voice(
     _check_and_prompt_hf_token()
 
     print(f"Loading Pocket TTS model weights ({BOLD}{language}{RESET})...", flush=True)
-    with _Spinner(f"Initializing Pocket TTS ({language})"):
-        try:
+    try:
+        with _Spinner(f"Initializing Pocket TTS ({language})"):
             model = TTSModel.load_model(language=language)
-        except Exception as exc:
-            print(f"\r{RED}Error loading Pocket TTS model: {exc}{RESET}", flush=True)
-            raise
+    except Exception as exc:
+        print(f"{RED}Error loading Pocket TTS model: {exc}{RESET}", flush=True)
+        raise
 
     if not getattr(model, "has_voice_cloning", True):
         msg = (
@@ -273,37 +295,36 @@ def clone_voice(
     size_mb = out_safetensors.stat().st_size / (1024 * 1024)
     print(f"{GREEN}✓ Saved cloned voice state: {BOLD}{out_safetensors}{RESET} ({size_mb:.2f} MB).\n", flush=True)
 
-    # 4. Generate preview synthesis
-    test_text = f"Hello! This is my newly cloned voice, {voice_name}, speaking for Waffle Audio."
-    preview_wav = out_dir / f"{voice_name}_preview.wav"
-    print(f"{CYAN}{BOLD}[4/4] Synthesizing speech preview...{RESET}", flush=True)
-    print(f"      Text: \"{test_text}\"", flush=True)
+    # 4. Generate preview synthesis (only if requested)
+    if play_sample:
+        test_text = f"Hello! This is my newly cloned voice, {voice_name}, speaking for Waffle Audio."
+        preview_wav = out_dir / f"{voice_name}_preview.wav"
+        print(f"{CYAN}{BOLD}[4/4] Synthesizing speech preview...{RESET}", flush=True)
+        print(f"      Text: \"{test_text}\"", flush=True)
 
-    try:
-        sample_rate = model.sample_rate
-        audio_chunks: list[np.ndarray] = []
-        with _Spinner("Synthesizing preview audio stream"):
-            for chunk in model.generate_audio_stream(state, test_text):
-                samples = chunk.detach().cpu().numpy().reshape(-1).astype(np.float32)
-                audio_chunks.append(samples)
+        try:
+            sample_rate = model.sample_rate
+            audio_chunks: list[np.ndarray] = []
+            with _Spinner("Synthesizing preview audio stream"):
+                for chunk in model.generate_audio_stream(state, test_text):
+                    samples = chunk.detach().cpu().numpy().reshape(-1).astype(np.float32)
+                    audio_chunks.append(samples)
 
-        if audio_chunks:
-            full_audio = np.concatenate(audio_chunks)
-            pcm_data = (np.clip(full_audio, -1.0, 1.0) * 32767).astype(np.int16)
-            with wave.open(str(preview_wav), "wb") as wf:
-                wf.setnchannels(1)
-                wf.setsampwidth(2)
-                wf.setframerate(sample_rate)
-                wf.writeframes(pcm_data.tobytes())
+            if audio_chunks:
+                full_audio = np.concatenate(audio_chunks)
+                pcm_data = (np.clip(full_audio, -1.0, 1.0) * 32767).astype(np.int16)
+                with wave.open(str(preview_wav), "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(sample_rate)
+                    wf.writeframes(pcm_data.tobytes())
 
-            print(f"{GREEN}✓ Preview synthesized and saved to {preview_wav.name}.{RESET}", flush=True)
-
-            if play_sample:
+                print(f"{GREEN}✓ Preview synthesized and saved to {preview_wav.name}.{RESET}", flush=True)
                 print(f"{CYAN}▶ Playing preview through speakers...{RESET}", flush=True)
                 _play_wav_file(preview_wav)
                 print(f"{GREEN}✓ Playback complete.{RESET}\n", flush=True)
-    except Exception as exc:
-        print(f"{YELLOW}Warning during preview synthesis: {exc}{RESET}\n", flush=True)
+        except Exception as exc:
+            print(f"{YELLOW}Warning during preview synthesis: {exc}{RESET}\n", flush=True)
 
     return out_safetensors
 
@@ -332,32 +353,32 @@ def interactive_mode() -> None:
     temp_audio_to_clean: Path | None = None
     source_audio: Path
 
-    if choice == "2":
-        path_str = input(f"\n{BOLD}Enter the path to your audio file: {RESET}").strip()
-        path = Path(path_str).expanduser().resolve()
-        if not path.is_file():
-            print(f"{RED}Error: File not found at '{path}'.{RESET}", flush=True)
-            sys.exit(1)
-        source_audio = path
-    else:
-        dur_str = input(f"\n{BOLD}Recording duration in seconds [default: 10]: {RESET}").strip() or "10"
-        try:
-            duration = max(3.0, float(dur_str))
-        except ValueError:
-            duration = 10.0
-
-        recorded_wav = _record_audio_from_microphone(duration_seconds=duration)
-        temp_audio_to_clean = recorded_wav
-        source_audio = recorded_wav
-
-        # Ask if user wants to hear their recording
-        hear = input(f"{BOLD}Play back your recording to check it? [y/N]: {RESET}").strip().lower()
-        if hear in ("y", "yes"):
-            print("▶ Playing recording...", flush=True)
-            _play_wav_file(recorded_wav)
-            print("✓ Playback complete.\n", flush=True)
-
     try:
+        if choice == "2":
+            path_str = input(f"\n{BOLD}Enter the path to your audio file: {RESET}").strip()
+            path = Path(path_str).expanduser().resolve()
+            if not path.is_file():
+                print(f"{RED}Error: File not found at '{path}'.{RESET}", flush=True)
+                sys.exit(1)
+            source_audio = path
+        else:
+            dur_str = input(f"\n{BOLD}Recording duration in seconds [default: 10]: {RESET}").strip() or "10"
+            try:
+                duration = min(_MAX_RECORDING_SECONDS, max(3.0, float(dur_str)))
+            except ValueError:
+                duration = 10.0
+
+            recorded_wav = _record_audio_from_microphone(duration_seconds=duration)
+            temp_audio_to_clean = recorded_wav
+            source_audio = recorded_wav
+
+            # Ask if user wants to hear their recording
+            hear = input(f"{BOLD}Play back your recording to check it? [y/N]: {RESET}").strip().lower()
+            if hear in ("y", "yes"):
+                print("▶ Playing recording...", flush=True)
+                _play_wav_file(recorded_wav)
+                print("✓ Playback complete.\n", flush=True)
+
         out_path = clone_voice(
             audio_path=source_audio,
             voice_name=voice_name,

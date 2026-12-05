@@ -5,6 +5,7 @@ import argparse
 import contextlib
 import logging
 import os
+import queue
 import signal
 import threading
 import time
@@ -24,18 +25,35 @@ def _setup_logging(benchmark_enabled: bool | None = None) -> None:
 @contextlib.contextmanager
 def _suppress_c_stderr():
     """Suppress C-level ALSA / PortAudio device warning noise on Linux/WSL."""
+    null_fd: int | None = None
+    old_stderr: int | None = None
     try:
         null_fd = os.open(os.devnull, os.O_WRONLY)
         old_stderr = os.dup(2)
         os.dup2(null_fd, 2)
         os.close(null_fd)
-        try:
-            yield
-        finally:
-            os.dup2(old_stderr, 2)
-            os.close(old_stderr)
+        null_fd = None
     except Exception:
+        if null_fd is not None:
+            try:
+                os.close(null_fd)
+            except OSError:
+                pass
+        if old_stderr is not None:
+            try:
+                os.close(old_stderr)
+            except OSError:
+                pass
         yield
+        return
+
+    try:
+        yield
+    finally:
+        try:
+            os.dup2(old_stderr, 2)
+        finally:
+            os.close(old_stderr)
 
 
 def main() -> None:
@@ -108,190 +126,201 @@ def main() -> None:
     stream = None
     ui = None
     Live = None
-    README_TARGET_E2E = 2.10
-    README_TARGET_FIRST_TOKEN = 0.45
-    README_TARGET_GATE = 0.40
-    README_TARGET_LLM_FULL = 1.47
-    README_TARGET_TTS_FIRST = 1.82
+    audio_proc_stop = threading.Event()
+    audio_proc_thread: threading.Thread | None = None
+
+    from services.conversation.src.benchmark import (
+        README_TARGET_E2E,
+        README_TARGET_FIRST_TOKEN,
+        README_TARGET_GATE,
+        README_TARGET_LLM_FULL,
+        README_TARGET_TTS_FIRST,
+    )
 
     try:
-        console.log(
-            f"[bold cyan]Starting Waffle Audio CLI[/bold cyan] (verbose={args.verbose}, voice={args.voice or 'default'})"
-        )
-        logger.info("Starting Waffle Audio CLI (verbose=%s, voice=%s)...", args.verbose, args.voice or "default")
-
-        status.update("[bold cyan]Loading core drivers & constants...[/bold cyan]")
-        import numpy as np
-        import sounddevice as sd
-        from rich.live import Live as _Live
-        Live = _Live
-        from constants import (
-            AEC_ENABLED,
-            ASSISTANT_NAME,
-            AUDIO_INPUT_DEVICE,
-            BARGE_IN_ENABLED,
-            OLLAMA_MODEL,
-            TRIGGER_MODE,
-        )
-        console.log("[green]✓[/green] Core audio drivers loaded")
-
-        # Initialize audio and conversation services
-        status.update("[bold cyan]Initializing Voice Activity Detection (VAD) & Echo Cancellation...[/bold cyan]")
-        from services.audio_processing.src import (
-            AcousticEchoCanceller,
-            BargeInController,
-            VADConfig,
-            VADService,
-        )
-        vad = VADService(VADConfig(min_silence_duration_ms=200, pre_speech_padding_ms=200))
-        aec = AcousticEchoCanceller()
-        console.log("[green]✓[/green] VAD & Echo Cancellation initialized")
-
-        status.update("[bold cyan]Initializing Speech-to-Text (Moonshine ONNX)...[/bold cyan]")
-        from services.stt.src import AudioQueueFull, STTService
-        stt = STTService()
-        console.log("[green]✓[/green] STT Service initialized")
-
-        status.update(f"[bold cyan]Connecting to LLM ({OLLAMA_MODEL}) & loading MCP tools...[/bold cyan]")
-        from services.llm.src import LLMProvider, LLMProviderConfig, LLMService
-        provider = LLMProvider(LLMProviderConfig())
-        llm = LLMService(provider)
-        tool_count = len(provider.tool_manager.get_ollama_tools())
-        console.log(f"[green]✓[/green] LLM Service initialized (model: {OLLAMA_MODEL}, tools available: {tool_count})")
-
-
-        status.update("[bold cyan]Loading Text-to-Speech engine...[/bold cyan]")
-        from services.tts.src import TTSConfig, TTSService
-        tts = TTSService(TTSConfig(voice=args.voice))
-        console.log("[green]✓[/green] TTS Service initialized")
-
-        status.update("[bold cyan]Initializing Audio Playback system...[/bold cyan]")
-        from services.audio.src import AudioPlayer
-        player = AudioPlayer()
-        player.set_upstream_busy(lambda: getattr(tts, "is_busy", False))
-        player.add_playback_monitor(aec.feed_reference)
-        tts.add_listener(player)
-        provider.set_tts(tts)
-        console.log("[green]✓[/green] Audio Player & Filler Phrases initialized")
-
-
-        status.update("[bold cyan]Wiring Conversation Pipeline & Barge-In Controller...[/bold cyan]")
-        from services.conversation.src import ConversationManager, ConversationUI
-        from services.conversation.src.ui import (
-            README_TARGET_E2E as _E2E,
-            README_TARGET_FIRST_TOKEN as _FT,
-            README_TARGET_GATE as _GATE,
-            README_TARGET_LLM_FULL as _LF,
-            README_TARGET_TTS_FIRST as _TF,
-        )
-        README_TARGET_E2E = _E2E
-        README_TARGET_FIRST_TOKEN = _FT
-        README_TARGET_GATE = _GATE
-        README_TARGET_LLM_FULL = _LF
-        README_TARGET_TTS_FIRST = _TF
-
-        is_trigger_mode = bool(args.trigger_mode or TRIGGER_MODE)
-        if is_trigger_mode:
+        try:
             console.log(
-                f"[yellow]Trigger mode ACTIVE[/yellow]: Assistant will only respond when 'Hey {ASSISTANT_NAME}' is spoken"
+                f"[bold cyan]Starting Waffle Audio CLI[/bold cyan] (verbose={args.verbose}, voice={args.voice or 'default'})"
             )
-            logger.info("Trigger mode active (trigger word: 'Hey %s')", ASSISTANT_NAME)
+            logger.info("Starting Waffle Audio CLI (verbose=%s, voice=%s)...", args.verbose, args.voice or "default")
 
-        ui = ConversationUI(
-            verbose=args.verbose,
-            trigger_mode=is_trigger_mode,
-            assistant_name=ASSISTANT_NAME,
-            benchmark_enabled=args.benchmark,
-        )
-        manager = ConversationManager(
-            stt=stt,
-            llm=llm,
-            tts=tts,
-            on_user_turn=ui.on_user_turn,
-            trigger_mode=is_trigger_mode,
-            assistant_name=ASSISTANT_NAME,
-            on_user_turn_ignored=ui.on_user_turn_ignored,
-        )
-        barge_in = BargeInController(
-            player=player,
-            manager=manager,
-            tts=tts,
-            llm=llm,
-            on_barge_in=ui.on_barge_in,
-        )
-        barge_in.enabled = BARGE_IN_ENABLED
-        vad.add_listener(barge_in)
-
-        stt.add_listener(ui)
-        llm.add_listener(ui)
-        player.add_playback_listener(ui)
-        console.log("[green]✓[/green] Real-time event listeners wired")
-
-        # Start backend services
-        status.update("[bold cyan]Starting Voice Activity Detection worker...[/bold cyan]")
-        vad.start()
-        console.log("[green]✓[/green] VAD service started")
-
-        status.update("[bold cyan]Starting Audio Player worker...[/bold cyan]")
-        player.start()
-        console.log("[green]✓[/green] Audio Player started")
-
-        status.update("[bold cyan]Starting TTS engine (loading models & voices)...[/bold cyan]")
-        tts.start()
-        console.log("[green]✓[/green] TTS service started")
-
-        status.update("[bold cyan]Starting LLM worker thread...[/bold cyan]")
-        llm.start()
-        console.log("[green]✓[/green] LLM service started")
-
-        status.update("[bold cyan]Starting Conversation Manager...[/bold cyan]")
-        manager.start()
-        console.log("[green]✓[/green] Conversation Manager started")
-
-        status.update("[bold cyan]Starting STT engine (loading Moonshine model)...[/bold cyan]")
-        stt.start()
-        console.log("[green]✓[/green] STT service started")
-
-        def audio_callback(indata, frames, time_info, status_flag):
-            if not BARGE_IN_ENABLED and player.is_playing:
-                return
-            try:
-                audio = indata.astype(np.float32).flatten()
-                if BARGE_IN_ENABLED and AEC_ENABLED:
-                    cleaned = aec.process(audio, 16000)
-                else:
-                    cleaned = audio
-
-                if BARGE_IN_ENABLED:
-                    vad.process(cleaned, 16000)
-
-                stt.push(cleaned, 16000)
-            except AudioQueueFull:
-                pass
-            except Exception:
-                logger.exception("Error in CLI audio callback.")
-
-        status.update("[bold cyan]Opening microphone input stream (16 kHz)...[/bold cyan]")
-        with _suppress_c_stderr():
-            stream = sd.InputStream(
-                samplerate=16000,
-                channels=1,
-                dtype="float32",
-                blocksize=512,
-                callback=audio_callback,
-                device=AUDIO_INPUT_DEVICE,
+            status.update("[bold cyan]Loading core drivers & constants...[/bold cyan]")
+            import numpy as np
+            import sounddevice as sd
+            from rich.live import Live as _Live
+            Live = _Live
+            from constants import (
+                AEC_ENABLED,
+                ASSISTANT_NAME,
+                AUDIO_INPUT_DEVICE,
+                BARGE_IN_ENABLED,
+                OLLAMA_MODEL,
+                TRIGGER_MODE,
             )
-            stream.start()
-        console.log("[green]✓[/green] Microphone audio stream active")
+            console.log("[green]✓[/green] Core audio drivers loaded")
 
-        status.update("[bold green]All services ready. Launching UI...[/bold green]")
-        time.sleep(0.3)
-    finally:
-        # Take the spinner off and detach console log handler once initialization completes
-        logging.getLogger().removeHandler(startup_log_handler)
-        status.stop()
+            # Initialize audio and conversation services
+            status.update("[bold cyan]Initializing Voice Activity Detection (VAD) & Echo Cancellation...[/bold cyan]")
+            from services.audio_processing.src import (
+                AcousticEchoCanceller,
+                BargeInController,
+                VADConfig,
+                VADService,
+            )
+            vad = VADService(VADConfig(min_silence_duration_ms=200, pre_speech_padding_ms=200))
+            aec = AcousticEchoCanceller()
+            console.log("[green]✓[/green] VAD & Echo Cancellation initialized")
 
-    try:
+            status.update("[bold cyan]Initializing Speech-to-Text (Moonshine ONNX)...[/bold cyan]")
+            from services.stt.src import AudioQueueFull, STTService
+            stt = STTService()
+            console.log("[green]✓[/green] STT Service initialized")
+
+            status.update(f"[bold cyan]Connecting to LLM ({OLLAMA_MODEL}) & loading MCP tools...[/bold cyan]")
+            from services.llm.src import LLMProvider, LLMProviderConfig, LLMService
+            provider = LLMProvider(LLMProviderConfig())
+            llm = LLMService(provider)
+            tool_count = len(provider.tool_manager.get_ollama_tools())
+            console.log(f"[green]✓[/green] LLM Service initialized (model: {OLLAMA_MODEL}, tools available: {tool_count})")
+
+            status.update("[bold cyan]Loading Text-to-Speech engine...[/bold cyan]")
+            from services.tts.src import TTSConfig, TTSService
+            tts = TTSService(TTSConfig(voice=args.voice))
+            console.log("[green]✓[/green] TTS Service initialized")
+
+            status.update("[bold cyan]Initializing Audio Playback system...[/bold cyan]")
+            from services.audio.src import AudioPlayer
+            player = AudioPlayer()
+            player.set_upstream_busy(lambda: getattr(tts, "is_busy", False))
+            player.add_playback_monitor(aec.feed_reference)
+            tts.add_listener(player)
+            provider.set_tts(tts)
+            console.log("[green]✓[/green] Audio Player & Filler Phrases initialized")
+
+            status.update("[bold cyan]Wiring Conversation Pipeline & Barge-In Controller...[/bold cyan]")
+            from services.conversation.src import ConversationManager, ConversationUI
+
+            is_trigger_mode = bool(args.trigger_mode or TRIGGER_MODE)
+            if is_trigger_mode:
+                console.log(
+                    f"[yellow]Trigger mode ACTIVE[/yellow]: Assistant will only respond when 'Hey {ASSISTANT_NAME}' is spoken"
+                )
+                logger.info("Trigger mode active (trigger word: 'Hey %s')", ASSISTANT_NAME)
+
+            ui = ConversationUI(
+                verbose=args.verbose,
+                trigger_mode=is_trigger_mode,
+                assistant_name=ASSISTANT_NAME,
+                benchmark_enabled=args.benchmark,
+            )
+            manager = ConversationManager(
+                stt=stt,
+                llm=llm,
+                tts=tts,
+                on_user_turn=ui.on_user_turn,
+                trigger_mode=is_trigger_mode,
+                assistant_name=ASSISTANT_NAME,
+                on_user_turn_ignored=ui.on_user_turn_ignored,
+            )
+            barge_in = BargeInController(
+                player=player,
+                manager=manager,
+                tts=tts,
+                llm=llm,
+                on_barge_in=ui.on_barge_in,
+            )
+            barge_in.enabled = BARGE_IN_ENABLED
+            vad.add_listener(barge_in)
+
+            stt.add_listener(ui)
+            llm.add_listener(ui)
+            player.add_playback_listener(ui)
+            console.log("[green]✓[/green] Real-time event listeners wired")
+
+            # Start backend services
+            status.update("[bold cyan]Starting Voice Activity Detection worker...[/bold cyan]")
+            vad.start()
+            console.log("[green]✓[/green] VAD service started")
+
+            status.update("[bold cyan]Starting Audio Player worker...[/bold cyan]")
+            player.start()
+            console.log("[green]✓[/green] Audio Player started")
+
+            status.update("[bold cyan]Starting TTS engine (loading models & voices)...[/bold cyan]")
+            tts.start()
+            console.log("[green]✓[/green] TTS service started")
+
+            status.update("[bold cyan]Starting LLM worker thread...[/bold cyan]")
+            llm.start()
+            console.log("[green]✓[/green] LLM service started")
+
+            status.update("[bold cyan]Starting Conversation Manager...[/bold cyan]")
+            manager.start()
+            console.log("[green]✓[/green] Conversation Manager started")
+
+            status.update("[bold cyan]Starting STT engine (loading Moonshine model)...[/bold cyan]")
+            stt.start()
+            console.log("[green]✓[/green] STT service started")
+
+            # Decouple PortAudio real-time callback from AEC/VAD/STT via bounded queue + worker thread
+            raw_audio_queue: queue.Queue = queue.Queue(maxsize=64)
+
+            def _audio_processing_worker() -> None:
+                while not audio_proc_stop.is_set():
+                    try:
+                        audio = raw_audio_queue.get(timeout=0.1)
+                    except queue.Empty:
+                        continue
+                    try:
+                        if not BARGE_IN_ENABLED and player.is_playing:
+                            continue
+                        if BARGE_IN_ENABLED and AEC_ENABLED:
+                            cleaned = aec.process(audio, 16000)
+                        else:
+                            cleaned = audio
+
+                        if BARGE_IN_ENABLED:
+                            vad.process(cleaned, 16000)
+
+                        stt.push(cleaned, 16000)
+                    except AudioQueueFull:
+                        pass
+                    except Exception:
+                        logger.exception("Error in CLI audio processing worker.")
+
+            audio_proc_thread = threading.Thread(
+                target=_audio_processing_worker,
+                name="cli-audio-processor",
+                daemon=True,
+            )
+            audio_proc_thread.start()
+
+            def audio_callback(indata, frames, time_info, status_flag):
+                # Real-time PortAudio callback: lock-free, non-blocking enqueue only
+                try:
+                    raw_audio_queue.put_nowait(indata.astype(np.float32, copy=True).ravel())
+                except queue.Full:
+                    pass
+
+            status.update("[bold cyan]Opening microphone input stream (16 kHz)...[/bold cyan]")
+            with _suppress_c_stderr():
+                stream = sd.InputStream(
+                    samplerate=16000,
+                    channels=1,
+                    dtype="float32",
+                    blocksize=512,
+                    callback=audio_callback,
+                    device=AUDIO_INPUT_DEVICE,
+                )
+                stream.start()
+            console.log("[green]✓[/green] Microphone audio stream active")
+
+            status.update("[bold green]All services ready. Launching UI...[/bold green]")
+            time.sleep(0.3)
+        finally:
+            logging.getLogger().removeHandler(startup_log_handler)
+            status.stop()
+
         # Run alternate screen live UI with 10 Hz refresh
         with Live(ui.render(0, console=console), console=console, screen=True, refresh_per_second=10) as live:
             frame = 0
@@ -313,24 +342,29 @@ def main() -> None:
             except Exception:
                 pass
 
-        if vad is not None:
-            vad.stop()
-        if stt is not None:
-            stt.stop()
-        if manager is not None:
-            manager.stop()
-        if llm is not None:
-            llm.stop()
-        if tts is not None:
-            tts.stop()
-        if player is not None:
-            player.stop()
+        audio_proc_stop.set()
+        if audio_proc_thread is not None:
+            audio_proc_thread.join(timeout=2.0)
+
+        for svc_name, svc in (
+            ("vad", vad),
+            ("stt", stt),
+            ("manager", manager),
+            ("llm", llm),
+            ("tts", tts),
+            ("player", player),
+        ):
+            if svc is not None:
+                try:
+                    svc.stop()
+                except Exception:
+                    logger.debug("Error stopping %s during CLI shutdown.", svc_name, exc_info=True)
 
         # Print clean conversation summary after restoring normal terminal
         print("\n" + "=" * 70)
         print("WAFFLE AUDIO — Conversation History")
         print("=" * 70)
-        history = ui.history
+        history = ui.history if ui is not None else []
         if not history:
             print("No conversation messages recorded.")
         else:
@@ -343,9 +377,9 @@ def main() -> None:
             summary_card = ui.benchmark_tracker.log_session_summary()
             if ui.benchmarks:
                 print("\n" + summary_card)
-                print("[dim]Detailed records appended to logs/voicechat.log, logs/benchmark.log, and logs/benchmarks.jsonl[/dim]\n")
+                console.print("[dim]Detailed records appended to logs/voicechat.log, logs/benchmark.log, and logs/benchmarks.jsonl[/dim]\n")
 
-        if args.benchmark and args.verbose and ui.benchmarks:
+        if args.benchmark and args.verbose and ui is not None and ui.benchmarks:
             print("\n" + "=" * 70)
             print("PER-TURN LATENCY TIMELINE & README BENCHMARK COMPARISON")
             print("=" * 70)

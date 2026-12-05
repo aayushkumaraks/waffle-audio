@@ -3,13 +3,13 @@
     "time": {
       "command": "uvx",
       "args": [
-        "mcp-server-time"
+        "mcp-server-time==2026.11.27"
       ]
     },
     "weather": {
       "command": "uvx",
       "args": [
-        "chuk-mcp-open-meteo"
+        "chuk-mcp-open-meteo==1.2.1"
       ]
     }
   }
