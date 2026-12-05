@@ -48,13 +48,15 @@ class TestSetupWizard(unittest.TestCase):
         val = setup.prompt_without_default("Your Location", non_interactive=False)
         self.assertEqual(val, "London, UK")
 
-    def test_run_setup_creates_env_file(self) -> None:
+    @patch("setup._detect_best_ollama_url", return_value="http://localhost:11434")
+    def test_run_setup_creates_env_file(self, mock_detect_ollama) -> None:
         setup.run_setup(env_path=self.env_file, force=True, non_interactive=True)
         self.assertTrue(self.env_file.is_file())
         content = self.env_file.read_text(encoding="utf-8")
 
         # Verify defaults are present
         self.assertIn('ASSISTANT_NAME="Waffle"', content)
+        self.assertIn('OLLAMA_BASE_URL="http://localhost:11434"', content)
         self.assertIn('OLLAMA_MODEL="qwen3.5:4b"', content)
         self.assertIn('VOICECHAT_TTS_VOICE="anna"', content)
         self.assertIn('AUDIO_INPUT_DEVICE="default"', content)
@@ -64,6 +66,18 @@ class TestSetupWizard(unittest.TestCase):
         self.assertIn('USER_NAME=""', content)
         self.assertIn('USER_LOCATION=""', content)
         self.assertIn('USER_TIMEZONE=""', content)
+        mock_detect_ollama.assert_called_once()
+
+    @patch("setup._detect_wsl_host_ip", return_value="172.19.96.1")
+    @patch("setup.urllib.request.urlopen")
+    def test_detect_best_ollama_url_simulated(self, mock_urlopen, mock_wsl_ip) -> None:
+        mock_resp = unittest.mock.MagicMock()
+        mock_resp.status = 200
+        mock_urlopen.return_value.__enter__.return_value = mock_resp
+
+        url = setup._detect_best_ollama_url()
+        self.assertEqual(url, "http://localhost:11434")
+        mock_urlopen.assert_called_once_with("http://localhost:11434/api/tags", timeout=1.5)
 
     def test_run_setup_skips_when_env_exists_without_force(self) -> None:
         self.env_file.write_text("CUSTOM_KEY=custom_value\n", encoding="utf-8")

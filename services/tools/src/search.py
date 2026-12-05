@@ -92,6 +92,7 @@ class DuckDuckGoSearch:
                     pass
             now = datetime.now(tz=tz).astimezone(tz=tz) if tz else datetime.now().astimezone()
             date_str = now.strftime("%A, %B %d, %Y")
+            time_str = now.strftime("%I:%M %p")
             if is_benchmark_enabled():
                 elapsed = time.perf_counter() - t_start
                 logger.info("[SEARCH BENCHMARK] Instant authoritative date/time query resolved in %.4fs: '%s'", elapsed, query)
@@ -173,8 +174,8 @@ class DuckDuckGoSearch:
 
         formatted_lines = [f"Search results for '{query}':"]
         for idx, item in enumerate(results[:limit], start=1):
-            title = item.get("title", "").strip()
-            body = item.get("body", "").strip()
+            title = str(item.get("title") or "").strip()
+            body = str(item.get("body") or "").strip()
             # Allow rich snippet up to 1000 characters so essential answers are preserved
             if len(body) > 1000:
                 body = body[:997] + "..."

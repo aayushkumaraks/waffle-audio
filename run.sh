@@ -2,7 +2,10 @@
 # ==============================================================================
 # Waffle Audio — One-Click Install & Run Script
 # ==============================================================================
-set -e
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
 
 # ANSI styling
 BOLD="\033[1m"
@@ -25,34 +28,36 @@ echo -e "${RESET}${BOLD}          Voice-to-Voice AI Assistant (CLI)${RESET}\n"
 # Ensure PATH includes standard user local bin directories
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 
-# 1. Check & Install uv if not present
+# 1. Check uv package manager (never silently pipe remote scripts to sh)
 echo -e "${CYAN}[1/4]${RESET} Checking package manager (uv)..."
 if ! command -v uv &> /dev/null; then
-    echo -e "${YELLOW}uv not found. Installing uv automatically...${RESET}"
-    curl -LsSf https://astral.sh/uv/install.sh | sh
-    export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
-    if ! command -v uv &> /dev/null; then
-        echo -e "${RED}Error: Failed to install uv. Please install uv manually: https://docs.astral.sh/uv/${RESET}"
-        exit 1
-    fi
-    echo -e "${GREEN}✓ uv installed successfully.${RESET}"
+    echo -e "${RED}Error: 'uv' package manager is not installed.${RESET}"
+    echo -e "${YELLOW}Please install uv via a verified package manager before continuing:${RESET}"
+    echo -e "  • pipx:   ${BOLD}pipx install uv${RESET}"
+    echo -e "  • brew:   ${BOLD}brew install uv${RESET}"
+    echo -e "  • docs:   https://docs.astral.sh/uv/getting-started/installation/"
+    exit 1
 else
     echo -e "${GREEN}✓ uv is ready ($(uv --version))${RESET}"
 fi
 
 # 2. Check PortAudio system dependency on Linux
-if [[ "$OSTYPE" == "linux-gnu"* ]]; then
+if [[ "${OSTYPE:-}" == "linux-gnu"* ]]; then
     echo -e "${CYAN}[2/4]${RESET} Checking audio library (PortAudio)..."
     if ! ldconfig -p 2>/dev/null | grep -q "libportaudio\.so" && ! dpkg -l 2>/dev/null | grep -q "libportaudio2"; then
-        echo -e "${YELLOW}PortAudio was not detected. Attempting installation via apt...${RESET}"
-        if command -v sudo &> /dev/null; then
-            sudo apt update && sudo apt install -y libportaudio2 portaudio19-dev pulseaudio-utils || true
+        echo -e "${YELLOW}PortAudio was not detected.${RESET}"
+        echo -e "${YELLOW}Install it with: sudo apt update && sudo apt install -y libportaudio2 portaudio19-dev pulseaudio-utils${RESET}"
+        if [ -t 0 ] && command -v sudo &> /dev/null; then
+            read -r -p "Install PortAudio via apt now? [y/N]: " install_pa || install_pa=""
+            if [[ "$install_pa" =~ ^[Yy]$ ]]; then
+                sudo apt update && sudo apt install -y libportaudio2 portaudio19-dev pulseaudio-utils
+            fi
         fi
     else
         echo -e "${GREEN}✓ PortAudio library found.${RESET}"
     fi
 else
-    echo -e "${CYAN}[2/4]${RESET} Checking audio subsystem: non-Linux OS (${OSTYPE}), using bundled drivers."
+    echo -e "${CYAN}[2/4]${RESET} Checking audio subsystem: non-Linux OS (${OSTYPE:-unknown}), using bundled drivers."
 fi
 
 # 3. Synchronize Python environment and dependencies
@@ -86,12 +91,12 @@ OLLAMA_BASE_URL=$(uv run --no-sync python -c "import constants; print(constants.
 MODEL_NAME=$(uv run --no-sync python -c "import constants; print(getattr(constants, 'OLLAMA_MODEL', 'qwen3.5:4b'))" 2>/dev/null || echo "qwen3.5:4b")
 OLLAMA_BASE_URL="${OLLAMA_BASE_URL%/}"
 
-if curl -s "${OLLAMA_BASE_URL}/api/tags" &> /dev/null; then
-    if curl -s "${OLLAMA_BASE_URL}/api/tags" | grep -q "${MODEL_NAME}"; then
+if TAGS_JSON=$(curl -fsS --max-time 3 "${OLLAMA_BASE_URL}/api/tags" 2>/dev/null); then
+    if printf '%s' "$TAGS_JSON" | uv run --no-sync python -c "import json, sys; target=sys.argv[1]; data=json.load(sys.stdin); names={m.get('name','') for m in data.get('models',[])}; sys.exit(0 if target in names or f'{target}:latest' in names else 1)" "${MODEL_NAME}" 2>/dev/null; then
         echo -e "${GREEN}✓ Ollama model '${MODEL_NAME}' is ready at ${OLLAMA_BASE_URL}.${RESET}"
     else
         echo -e "${YELLOW}Model '${MODEL_NAME}' not found at ${OLLAMA_BASE_URL}. Pulling model now...${RESET}"
-        ollama pull "${MODEL_NAME}" || true
+        OLLAMA_HOST="${OLLAMA_BASE_URL}" ollama pull "${MODEL_NAME}" || true
     fi
 else
     echo -e "${YELLOW}Warning: Ollama not reachable at ${OLLAMA_BASE_URL}.${RESET}"
@@ -123,7 +128,7 @@ for arg in "$@"; do
 done
 
 if [ "$HAS_VOICE_FLAG" = false ]; then
-    CLONED_DIR="cloned_voices"
+    CLONED_DIR=$(uv run --no-sync python -c "import constants; print(constants.CLONED_VOICES_DIR)" 2>/dev/null || echo "cloned_voices")
     CLONED_VOICES=()
     if [ -d "$CLONED_DIR" ]; then
         while IFS= read -r f; do
@@ -131,7 +136,7 @@ if [ "$HAS_VOICE_FLAG" = false ]; then
                 name=$(basename "$f" .safetensors)
                 CLONED_VOICES+=("$name")
             fi
-        done < <(find "$CLONED_DIR" -maxdepth 1 -name "*.safetensors" 2>/dev/null | sort)
+        done < <(find "$CLONED_DIR" -maxdepth 1 -type f -name "*.safetensors" ! -name ".*" 2>/dev/null | sort)
     fi
 
     if [ ${#CLONED_VOICES[@]} -gt 0 ]; then

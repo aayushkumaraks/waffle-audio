@@ -1,68 +1,100 @@
 """Kokoro backend retained for the feature-flag rollout."""
 from __future__ import annotations
+
 import asyncio
 import queue
 import threading
 from collections.abc import Iterator
-import numpy as np
 from typing import TYPE_CHECKING
+
+import numpy as np
 
 if TYPE_CHECKING:
     from kokoro_onnx import Kokoro
+
 from constants import KOKORO_DEFAULT_LANGUAGE, KOKORO_DEFAULT_VOICE
 from .base_tts_service import BaseTTSService
-from .tts_types import AudioBuffer, TTSConfig
+from .tts_types import AudioBuffer, ServiceNotStarted, TTSConfig
 
-_STREAM_END = object()
+_SENTINEL = object()
 
 
 class KokoroTTSService(BaseTTSService):
     def __init__(self, config: TTSConfig) -> None:
-        super().__init__(config); self._engine: Kokoro | None = None
+        super().__init__(config)
+        self._engine: Kokoro | None = None
+
     def _load_engine(self) -> None:
         from kokoro_onnx import Kokoro
-        self._engine = Kokoro(model_path=self._config.model_path, voices_path=self._config.voices_path)
-    def _unload_engine(self) -> None: self._engine = None
+
+        self._engine = Kokoro(
+            model_path=self._config.model_path,
+            voices_path=self._config.voices_path,
+        )
+
+    def _unload_engine(self) -> None:
+        self._engine = None
+
     def _stream_audio(self, text: str) -> tuple[Iterator[AudioBuffer], int]:
-        assert self._engine is not None
-        chunk_queue: queue.Queue[AudioBuffer | Exception | object] = queue.Queue()
+        if self._engine is None:
+            raise ServiceNotStarted("KokoroTTSService engine is not loaded.")
+
+        engine = self._engine
+        voice = self._config.voice or KOKORO_DEFAULT_VOICE
+        speed = self._config.speed
+        lang = self._config.language or KOKORO_DEFAULT_LANGUAGE
+
+        chunk_queue: queue.Queue[object] = queue.Queue(maxsize=8)
+        cancel_event = threading.Event()
         rate_ready = threading.Event()
-        sample_rate_holder = [24000]
+        rate_holder = [24000]
+        error_holder: list[BaseException | None] = [None]
 
-        def _producer() -> None:
-            async def _run() -> None:
-                async for audio, sr in self._engine.create_stream(
-                    text=text,
-                    voice=self._config.voice or KOKORO_DEFAULT_VOICE,
-                    speed=self._config.speed,
-                    lang=self._config.language or KOKORO_DEFAULT_LANGUAGE,
-                ):
-                    sample_rate_holder[0] = sr
-                    rate_ready.set()
-                    chunk_queue.put(audio.astype(np.float32, copy=False))
-
+        async def produce() -> None:
             try:
-                asyncio.run(_run())
-            except Exception as exc:
-                chunk_queue.put(exc)
+                async for audio, sr in engine.create_stream(
+                    text=text, voice=voice, speed=speed, lang=lang
+                ):
+                    if not rate_ready.is_set():
+                        rate_holder[0] = sr
+                        rate_ready.set()
+                    if cancel_event.is_set():
+                        break
+                    chunk = audio.astype(np.float32, copy=False)
+                    while not cancel_event.is_set():
+                        try:
+                            chunk_queue.put(chunk, timeout=0.05)
+                            break
+                        except queue.Full:
+                            continue
+            except BaseException as exc:
+                error_holder[0] = exc
             finally:
                 rate_ready.set()
-                chunk_queue.put(_STREAM_END)
+                try:
+                    chunk_queue.put(_SENTINEL, timeout=0.5)
+                except queue.Full:
+                    pass
 
-        thread = threading.Thread(target=_producer, name="kokoro-stream", daemon=True)
-        thread.start()
-        rate_ready.wait(timeout=10.0)
+        producer_thread = threading.Thread(
+            target=lambda: asyncio.run(produce()),
+            name="kokoro-stream-producer",
+            daemon=True,
+        )
+        producer_thread.start()
+        rate_ready.wait(timeout=30.0)
 
-        def _iter_chunks() -> Iterator[AudioBuffer]:
+        def stream() -> Iterator[AudioBuffer]:
             try:
                 while True:
                     item = chunk_queue.get()
-                    if item is _STREAM_END:
+                    if item is _SENTINEL:
                         break
-                    if isinstance(item, Exception):
-                        raise item
-                    yield item
+                    yield item  # type: ignore[misc]
+                if error_holder[0] is not None:
+                    raise error_holder[0]
             finally:
-                thread.join(timeout=2.0)
+                cancel_event.set()
+                producer_thread.join(timeout=2.0)
 
-        return _iter_chunks(), sample_rate_holder[0]
+        return stream(), rate_holder[0]

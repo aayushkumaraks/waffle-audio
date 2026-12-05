@@ -3,21 +3,21 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import math
 import queue
 import threading
 import wave
+from collections import deque
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Literal
 
 import numpy as np
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
-from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from constants import (
     API_CORS_ALLOW_ORIGINS,
@@ -38,8 +38,7 @@ logger = logging.getLogger(__name__)
 
 
 def _parse_cors_origins(value: str) -> list[str]:
-    origins = [item.strip() for item in value.split(",") if item.strip()]
-    return origins or ["*"]
+    return [item.strip() for item in value.split(",") if item.strip()]
 
 
 def _audio_to_wav_bytes(audio: np.ndarray, sample_rate: int) -> bytes:
@@ -54,11 +53,11 @@ def _audio_to_wav_bytes(audio: np.ndarray, sample_rate: int) -> bytes:
 
 class ChatMessage(BaseModel):
     role: Literal["user", "assistant"]
-    content: str = Field(min_length=1)
+    content: str = Field(min_length=1, max_length=16_000)
 
 
 class LLMGenerateRequest(BaseModel):
-    messages: list[ChatMessage] = Field(min_length=1)
+    messages: list[ChatMessage] = Field(min_length=1, max_length=64)
     timeout_seconds: float = Field(default=90.0, ge=1.0, le=300.0)
 
 
@@ -67,16 +66,24 @@ class LLMGenerateResponse(BaseModel):
 
 
 class TTSRequest(BaseModel):
-    text: str = Field(min_length=1)
+    text: str = Field(min_length=1, max_length=4_000)
 
 
 class STTPushRequest(BaseModel):
-    sample_rate: int = Field(gt=0)
-    samples: list[float] = Field(min_length=1)
+    sample_rate: int = Field(ge=8000, le=192000)
+    samples: list[float] = Field(min_length=1, max_length=480_000)
+
+    @field_validator("samples")
+    @classmethod
+    def _validate_finite_samples(cls, values: list[float]) -> list[float]:
+        for v in values:
+            if not math.isfinite(v):
+                raise ValueError("Audio samples must be finite numbers.")
+        return values
 
 
 class ConversationRequest(BaseModel):
-    text: str = Field(min_length=1)
+    text: str = Field(min_length=1, max_length=8_000)
 
 
 class TranscriptEvent(BaseModel):
@@ -112,8 +119,8 @@ class _OneShotGenerationListener(LLMListener):
 
 
 class _TranscriptCollector(STTListener):
-    def __init__(self) -> None:
-        self._events: list[TranscriptEvent] = []
+    def __init__(self, maxlen: int = 200) -> None:
+        self._events: deque[TranscriptEvent] = deque(maxlen=maxlen)
         self._lock = threading.Lock()
 
     def on_transcript_started(self, text: str) -> None:
@@ -127,7 +134,7 @@ class _TranscriptCollector(STTListener):
 
     def snapshot(self) -> list[TranscriptEvent]:
         with self._lock:
-            return self._events.copy()
+            return list(self._events)
 
     def clear(self) -> None:
         with self._lock:
@@ -153,6 +160,7 @@ class ServiceRuntime:
     transcript_collector: _TranscriptCollector
     vad: VADService
     running: bool = False
+    _lifecycle_lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
     @classmethod
     def create(cls) -> "ServiceRuntime":
@@ -188,36 +196,65 @@ class ServiceRuntime:
         )
 
     def start(self) -> None:
-        if self.running:
-            return
+        with self._lifecycle_lock:
+            if self.running:
+                return
 
-        self.player.start()
-        self.vad.start()
-        self.tts.start()
-        self.llm.start()
-        self.conversation.start()
-        self.stt.start()
+            ordered = [
+                ("player", self.player),
+                ("vad", self.vad),
+                ("tts", self.tts),
+                ("llm", self.llm),
+                ("conversation", self.conversation),
+                ("stt", self.stt),
+            ]
+            started: list[tuple[str, object]] = []
+            try:
+                for name, svc in ordered:
+                    svc.start()  # type: ignore[attr-defined]
+                    started.append((name, svc))
+            except Exception:
+                for name, svc in reversed(started):
+                    try:
+                        svc.stop()  # type: ignore[attr-defined]
+                    except Exception:
+                        logger.exception("Error rolling back service '%s' during start.", name)
+                raise
 
-        self.running = True
-        logger.info("All services started.")
+            self.running = True
+            logger.info("All services started.")
 
     def stop(self) -> None:
-        if not self.running:
-            return
+        with self._lifecycle_lock:
+            if not self.running:
+                return
+            self.running = False
 
-        self.stt.stop()
-        self.vad.stop()
-        self.conversation.stop()
-        self.llm.stop()
-        self.tts.stop()
-        self.player.stop()
+            for name, svc in (
+                ("stt", self.stt),
+                ("vad", self.vad),
+                ("conversation", self.conversation),
+                ("llm", self.llm),
+                ("tts", self.tts),
+                ("player", self.player),
+            ):
+                try:
+                    svc.stop()  # type: ignore[attr-defined]
+                except Exception:
+                    logger.exception("Error stopping service '%s'.", name)
 
-        self.running = False
-        logger.info("All services stopped.")
+            logger.info("All services stopped.")
 
 
 runtime = ServiceRuntime.create()
-_llm_request_lock = threading.Lock()
+_llm_request_lock: asyncio.Lock | None = None
+
+
+def _get_llm_request_lock() -> asyncio.Lock:
+    global _llm_request_lock
+    if _llm_request_lock is None:
+        _llm_request_lock = asyncio.Lock()
+    return _llm_request_lock
 
 
 @asynccontextmanager
@@ -246,8 +283,8 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=_parse_cors_origins(API_CORS_ALLOW_ORIGINS),
     allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
 
@@ -262,22 +299,24 @@ def health() -> AppStatus:
 
 
 @app.post("/llm/generate", response_model=LLMGenerateResponse)
-def generate_llm(request: LLMGenerateRequest) -> LLMGenerateResponse:
+async def generate_llm(request: LLMGenerateRequest) -> LLMGenerateResponse:
     listener = _OneShotGenerationListener()
 
-    with _llm_request_lock:
+    async with _get_llm_request_lock():
+        if runtime.conversation.is_generating:
+            raise HTTPException(status_code=409, detail="LLM is currently busy with an active conversation turn.")
         runtime.llm.add_listener(listener)
-
         try:
-            runtime.llm.generate(
-                [Message(role=message.role, content=message.content) for message in request.messages]
-            )
-        except queue.Full as exc:
-            runtime.llm.remove_listener(listener)
-            raise HTTPException(status_code=429, detail="LLM queue is full.") from exc
+            try:
+                runtime.llm.generate(
+                    [Message(role=message.role, content=message.content) for message in request.messages]
+                )
+            except queue.Full as exc:
+                raise HTTPException(status_code=429, detail="LLM queue is full.") from exc
 
-        completed = listener.wait(request.timeout_seconds)
-        runtime.llm.remove_listener(listener)
+            completed = await asyncio.to_thread(listener.wait, request.timeout_seconds)
+        finally:
+            runtime.llm.remove_listener(listener)
 
     if not completed:
         raise HTTPException(status_code=504, detail="Timed out waiting for LLM response.")
@@ -298,7 +337,7 @@ def speak_tts(request: TTSRequest) -> dict[str, str]:
 @app.post("/tts/synthesize")
 async def synthesize_tts(request: TTSRequest) -> Response:
     """Synthesize text and return a WAV audio file for browser playback."""
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
 
     def _synth() -> bytes:
         from services.tts.src.tts_service import ServiceNotStarted
@@ -308,7 +347,10 @@ async def synthesize_tts(request: TTSRequest) -> Response:
             raise HTTPException(status_code=503, detail="TTS engine not ready.") from exc
         return _audio_to_wav_bytes(audio, sample_rate)
 
-    wav_bytes = await loop.run_in_executor(None, _synth)
+    try:
+        wav_bytes = await asyncio.wait_for(loop.run_in_executor(None, _synth), timeout=60.0)
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(status_code=504, detail="Timed out waiting for TTS synthesis.") from exc
     return Response(content=wav_bytes, media_type="audio/wav")
 
 
@@ -353,22 +395,29 @@ def clear_conversation_history() -> dict[str, str]:
 
 
 class WebRTCOfferRequest(BaseModel):
-    sdp: str
-    type: str
+    sdp: str = Field(min_length=1, max_length=64_000)
+    type: Literal["offer"]
 
 
 @app.post("/webrtc/offer")
 async def webrtc_offer(offer: WebRTCOfferRequest) -> dict[str, str]:
     """Exchange SDP: accept a browser offer and return the server answer."""
-    return await _webrtc_create_answer(
-        offer.sdp,
-        offer.type,
-        runtime.tts,
-        runtime.stt,
-        runtime.vad,
-        conversation=runtime.conversation,
-        player=runtime.player,
-    )
+    try:
+        return await _webrtc_create_answer(
+            offer.sdp,
+            offer.type,
+            runtime.tts,
+            runtime.stt,
+            runtime.vad,
+            conversation=runtime.conversation,
+            player=runtime.player,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except TimeoutError as exc:
+        raise HTTPException(status_code=504, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @app.post("/conversation/barge-in")
@@ -376,21 +425,13 @@ def trigger_barge_in() -> dict[str, str]:
     """Instantly interrupt assistant speech and ongoing LLM generation."""
     runtime.player.interrupt()
     runtime.conversation.barge_in()
-    runtime.tts.interrupt()
+    runtime.player.interrupt()
     return {"status": "interrupted"}
-
 
 
 @app.get("/audio/status")
 def audio_status() -> dict[str, bool]:
     return {"is_playing": runtime.player.is_playing}
-
-
-_WEBAPP_ROOT = Path(__file__).resolve().parent.parent.parent / "tools" / "webapp"
-_WEBAPP_DIST = _WEBAPP_ROOT / "dist"
-_WEBAPP_DIR = _WEBAPP_DIST if _WEBAPP_DIST.is_dir() else _WEBAPP_ROOT
-if _WEBAPP_DIR.is_dir():
-    app.mount("/ui", StaticFiles(directory=_WEBAPP_DIR, html=True), name="webapp")
 
 
 def main() -> None:

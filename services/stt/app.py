@@ -2,7 +2,7 @@ import time
 import sounddevice as sd
 import numpy as np
 
-from .src.stt_service import STTListener, STTService
+from .src.stt_service import STTListener, STTService, STTServiceError
 
 class ConsoleListener(STTListener):
     def on_transcript_started(self, text: str) -> None:
@@ -24,8 +24,11 @@ def main() -> None:
         if status:
             print(status)
 
-        audio = indata.astype(np.float32).flatten()
-        service.push(audio, 16000)
+        audio = indata.astype(np.float32, copy=False).ravel()
+        try:
+            service.push(audio, 16000)
+        except STTServiceError:
+            pass
 
     stream = sd.InputStream(
         samplerate=16000,
@@ -43,6 +46,8 @@ def main() -> None:
         while True:
             time.sleep(0.1)
     except KeyboardInterrupt:
+        pass
+    finally:
         stream.stop()
         stream.close()
         service.stop()

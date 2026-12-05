@@ -1,10 +1,18 @@
 """Smoke-test Pocket TTS streaming independently of the application."""
 
+import os
 import time
+from pathlib import Path
 
 import numpy as np
 
-from constants import POCKET_TTS_DEFAULT_LANGUAGE, POCKET_TTS_DEFAULT_VOICE
+from constants import (
+    POCKET_TTS_CACHE_DIR,
+    POCKET_TTS_DEFAULT_LANGUAGE,
+    POCKET_TTS_DEFAULT_VOICE,
+)
+
+os.environ.setdefault("HF_HOME", str(Path(POCKET_TTS_CACHE_DIR).resolve()))
 
 
 def main() -> None:

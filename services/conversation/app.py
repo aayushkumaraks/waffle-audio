@@ -1,4 +1,4 @@
-"""Clone of conversation app with no logs and proper CLI UI."""
+"""Entrypoint wrapper for the Waffle Audio interactive conversation CLI."""
 from services.conversation.cli import main
 
 if __name__ == "__main__":

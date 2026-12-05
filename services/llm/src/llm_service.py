@@ -76,8 +76,11 @@ class LLMService(LLMCallbacks):
         self._provider = provider
 
         self._listeners: list[LLMListener] = []
+        self._listeners_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._epoch: int = 0
 
-        self._generation_queue: queue.Queue[Sequence[Message]] = queue.Queue(
+        self._generation_queue: queue.Queue[object] = queue.Queue(
             maxsize=1,
         )
 
@@ -107,14 +110,18 @@ class LLMService(LLMCallbacks):
         self._started = True
 
     def stop(self) -> None:
-        """Stop the LLM service."""
+        """Stop the LLM service cleanly."""
 
         if not self._started:
             raise ServiceNotStarted("LLMService is not started.")
-        
-        self._shutdown.set()
 
-        self._generation_queue.put_nowait(_STOP)
+        self._shutdown.set()
+        self.abort()
+
+        try:
+            self._generation_queue.put_nowait(_STOP)
+        except queue.Full:
+            pass
 
         if self._worker_thread is not None:
             self._worker_thread.join(timeout=5)
@@ -127,14 +134,20 @@ class LLMService(LLMCallbacks):
 
     def abort(self) -> None:
         """Instantly abort any active generation and drain pending queue items."""
+        with self._state_lock:
+            self._epoch += 1
+
         if hasattr(self._provider, "abort"):
             self._provider.abort()
 
-        while not self._generation_queue.empty():
+        while True:
             try:
                 item = self._generation_queue.get_nowait()
                 if item is _STOP:
-                    self._generation_queue.put_nowait(_STOP)
+                    try:
+                        self._generation_queue.put_nowait(_STOP)
+                    except queue.Full:
+                        pass
                     break
             except queue.Empty:
                 break
@@ -145,43 +158,47 @@ class LLMService(LLMCallbacks):
         if not self._started:
             raise ServiceNotStarted("LLMService is not started.")
 
-        self._generation_queue.put_nowait(list(messages))
+        with self._state_lock:
+            epoch = self._epoch
+
+        self._generation_queue.put_nowait((epoch, list(messages)))
+
+    def _snapshot_listeners(self) -> tuple[LLMListener, ...]:
+        with self._listeners_lock:
+            return tuple(self._listeners)
 
     def add_listener(self, listener: LLMListener) -> None:
         """Register a listener."""
-
-        if listener not in self._listeners:
-            self._listeners.append(listener)
+        with self._listeners_lock:
+            if listener not in self._listeners:
+                self._listeners.append(listener)
 
     def remove_listener(self, listener: LLMListener) -> None:
         """Remove a registered listener."""
-
-        if listener in self._listeners:
-            self._listeners.remove(listener)
+        with self._listeners_lock:
+            if listener in self._listeners:
+                self._listeners.remove(listener)
 
     def on_generation_started(self) -> None:
         """Dispatch generation started."""
-
-        for listener in tuple(self._listeners):
+        for listener in self._snapshot_listeners():
             listener.on_generation_started()
 
     def on_generation_updated(self, text: str) -> None:
         """Dispatch generation updates."""
-
-        for listener in tuple(self._listeners):
+        for listener in self._snapshot_listeners():
             listener.on_generation_updated(text)
 
     def on_generation_completed(self, text: str) -> None:
         """Dispatch generation completed."""
-
-        for listener in tuple(self._listeners):
+        for listener in self._snapshot_listeners():
             listener.on_generation_completed(text)
 
     def on_tool_started(
         self, tool_name: str, arguments: dict, phrase: str | None = None
     ) -> None:
         """Dispatch tool started."""
-        for listener in tuple(self._listeners):
+        for listener in self._snapshot_listeners():
             try:
                 try:
                     listener.on_tool_started(tool_name, arguments, phrase)
@@ -199,7 +216,7 @@ class LLMService(LLMCallbacks):
         server: str = "mcp",
     ) -> None:
         """Dispatch tool completed with benchmark timing and metadata."""
-        for listener in tuple(self._listeners):
+        for listener in self._snapshot_listeners():
             try:
                 try:
                     listener.on_tool_completed(
@@ -215,7 +232,7 @@ class LLMService(LLMCallbacks):
 
     def record_followup_llm(self, first_token_dur: float, full_dur: float) -> None:
         """Forward follow-up LLM stream timings to listeners."""
-        for listener in tuple(self._listeners):
+        for listener in self._snapshot_listeners():
             if hasattr(listener, "record_followup_llm"):
                 try:
                     listener.record_followup_llm(first_token_dur, full_dur)
@@ -227,18 +244,27 @@ class LLMService(LLMCallbacks):
     def phrase_manager(self):
         return getattr(self._provider, "phrase_manager", None)
 
-
-
     def _process_generation_queue(self):
-        while True:
-            item = self._generation_queue.get()
+        while not self._shutdown.is_set():
+            try:
+                item = self._generation_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
 
             if item is _STOP:
                 break
 
+            if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], int):
+                epoch, messages = item
+                with self._state_lock:
+                    if epoch != self._epoch:
+                        continue
+            else:
+                messages = item
+
             try:
                 self._provider.generate(
-                    messages=item,
+                    messages=messages,
                     callbacks=self,
                 )
             except Exception as exc:

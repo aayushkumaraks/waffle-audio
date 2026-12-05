@@ -11,8 +11,8 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
-import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,7 +28,35 @@ README_TARGET_TTS_FIRST = 1.82      # Pocket TTS first sentence audio synthesis
 README_TARGET_E2E = 2.10           # End-to-end latency (user speech end to sound from speaker)
 
 logger = logging.getLogger(__name__)
-benchmark_logger = logging.getLogger("waffle.benchmark")
+
+_SENSITIVE_KEY_RE = re.compile(r"(token|secret|key|password|auth|credential|cookie|bearer)", re.I)
+_BEARER_VALUE_RE = re.compile(r"(Bearer\s+\S+|ghp_[A-Za-z0-9]+|hf_[A-Za-z0-9]+|sk-[A-Za-z0-9]+)", re.I)
+
+
+def _sanitize_log_text(text: str, max_len: int | None = None) -> str:
+    """Strip newlines/control chars and redact common secret patterns before disk logging."""
+    cleaned = re.sub(r"[\r\n\x00-\x1f\x7f]+", " ", str(text or "")).strip()
+    cleaned = _BEARER_VALUE_RE.sub("***REDACTED***", cleaned)
+    if max_len is not None and len(cleaned) > max_len:
+        return cleaned[:max_len]
+    return cleaned
+
+
+def _sanitize_arguments(arguments: dict[str, Any] | None) -> dict[str, Any]:
+    """Redact sensitive keys and sanitize values in tool argument dicts."""
+    if not arguments:
+        return {}
+    sanitized: dict[str, Any] = {}
+    for k, v in arguments.items():
+        if _SENSITIVE_KEY_RE.search(str(k)):
+            sanitized[str(k)] = "***REDACTED***"
+        elif isinstance(v, dict):
+            sanitized[str(k)] = _sanitize_arguments(v)
+        elif isinstance(v, str):
+            sanitized[str(k)] = _sanitize_log_text(v, max_len=200)
+        else:
+            sanitized[str(k)] = v
+    return sanitized
 
 
 def _format_diff(observed: float, target: float) -> str:
@@ -101,8 +129,8 @@ class BenchmarkTracker:
         self.enabled: bool = bool(enabled) if enabled is not None else is_benchmark_enabled()
 
         self._lock = threading.Lock()
+        self._io_lock = threading.Lock()
         self._turn_counter: int = 0
-        self._session_start_time: float = time.time()
 
         # In-flight tool execution accumulator for current turn
         self._current_turn_tools: list[ToolExecutionMetric] = []
@@ -111,7 +139,6 @@ class BenchmarkTracker:
         self._current_followup_done: float | None = None
 
         # Cumulative metric aggregates
-        self._turns: list[TurnMetric] = []
         self._basic_turns_count: int = 0
         self._tool_turns_count: int = 0
 
@@ -156,15 +183,15 @@ class BenchmarkTracker:
     ) -> ToolExecutionMetric:
         """Record an executed tool call within the active turn."""
         metric = ToolExecutionMetric(
-            name=name,
-            arguments=arguments or {},
+            name=_sanitize_log_text(name, max_len=80),
+            arguments=_sanitize_arguments(arguments),
             duration=round(duration, 4),
             duration_ms=round(duration * 1000.0, 2),
             fallback=fallback,
-            server=server,
+            server=_sanitize_log_text(server, max_len=80),
             status=status,
             result_len=result_len,
-            result_preview=result_preview[:120] if result_preview else "",
+            result_preview=_sanitize_log_text(result_preview, max_len=120) if result_preview else "",
         )
         if not self.enabled:
             return metric
@@ -264,8 +291,8 @@ class BenchmarkTracker:
                 turn_index=turn_idx,
                 timestamp=datetime.now(timezone.utc).isoformat(),
                 turn_type=turn_type,
-                user_text=user_text.strip(),
-                assistant_text=assistant_text.strip(),
+                user_text=_sanitize_log_text(user_text),
+                assistant_text=_sanitize_log_text(assistant_text),
                 speech_duration=round(speech_duration, 3),
                 gate_dur=round(gate_dur, 3),
                 first_token_dur=round(first_token_dur, 3),
@@ -275,14 +302,12 @@ class BenchmarkTracker:
                 total_dur=round(total_dur, 3),
                 tools=tools_snapshot,
                 total_tool_dur=round(total_tool_dur, 3),
-                filler_phrase=filler_snapshot.get("text", ""),
+                filler_phrase=_sanitize_log_text(filler_snapshot.get("text", "")),
                 filler_emotion=filler_snapshot.get("emotion", ""),
                 filler_category=filler_snapshot.get("category", ""),
                 followup_first_token_dur=round(followup_ttft, 3),
                 followup_full_dur=round(followup_full, 3),
             )
-
-            self._turns.append(metric)
 
             # Update running averages
             if is_tool_turn:
@@ -505,23 +530,24 @@ class BenchmarkTracker:
         # 1. Log to main application log (logs/voicechat.log)
         logger.info("\n%s\n\n%s", card, averages)
 
-        # 2. Log to dedicated benchmark log (logs/benchmark.log)
-        try:
-            with open(self.benchmark_log_path, "a", encoding="utf-8") as bf:
-                bf.write(f"\n{card}\n\n{averages}\n")
-                bf.flush()
-        except Exception as exc:
-            logger.warning("Could not write to %s: %s", self.benchmark_log_path, exc)
+        with self._io_lock:
+            # 2. Log to dedicated benchmark log (logs/benchmark.log)
+            try:
+                with open(self.benchmark_log_path, "a", encoding="utf-8") as bf:
+                    bf.write(f"\n{card}\n\n{averages}\n")
+                    bf.flush()
+            except Exception as exc:
+                logger.warning("Could not write to %s: %s", self.benchmark_log_path, exc)
 
-        # 3. Append JSONL record to logs/benchmarks.jsonl
-        try:
-            json_record = asdict(metric)
-            json_record["cumulative_averages"] = self.get_cumulative_stats()
-            with open(self.jsonl_path, "a", encoding="utf-8") as jf:
-                jf.write(json.dumps(json_record) + "\n")
-                jf.flush()
-        except Exception as exc:
-            logger.warning("Could not write to %s: %s", self.jsonl_path, exc)
+            # 3. Append JSONL record to logs/benchmarks.jsonl
+            try:
+                json_record = asdict(metric)
+                json_record["cumulative_averages"] = self.get_cumulative_stats()
+                with open(self.jsonl_path, "a", encoding="utf-8") as jf:
+                    jf.write(json.dumps(json_record) + "\n")
+                    jf.flush()
+            except Exception as exc:
+                logger.warning("Could not write to %s: %s", self.jsonl_path, exc)
 
     def log_session_summary(self) -> str:
         """Log and return the final cumulative averages summary at shutdown."""
@@ -530,12 +556,13 @@ class BenchmarkTracker:
 
         summary = self.format_averages_summary()
         logger.info("\n%s", summary)
-        try:
-            with open(self.benchmark_log_path, "a", encoding="utf-8") as bf:
-                bf.write(f"\nFINAL SESSION BENCHMARK SUMMARY:\n{summary}\n")
-                bf.flush()
-        except Exception:
-            pass
+        with self._io_lock:
+            try:
+                with open(self.benchmark_log_path, "a", encoding="utf-8") as bf:
+                    bf.write(f"\nFINAL SESSION BENCHMARK SUMMARY:\n{summary}\n")
+                    bf.flush()
+            except Exception:
+                pass
         return summary
 
 

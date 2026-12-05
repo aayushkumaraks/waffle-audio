@@ -19,8 +19,8 @@ Waffle-Audio is a real-time, voice-to-voice assistant that runs entirely on your
 - **Model Context Protocol (MCP) & Web Search**: Dynamically invokes installed MCP tools (SQLite, filesystem, GitHub, time) and automatically falls back to DuckDuckGo search for real-time news and facts.
 - **10-Second Voice Cloning**: Clone any voice from a quick 10–15s mic recording or audio file to give your assistant a custom persona.
 - **Asynchronous Context Compactor**: Background summarizer rolls older conversation history into compact memory, preventing small LLMs from slowing down over long sessions.
-- **Comprehensive Unit Test Suite**: 111 deterministic unit tests covering core services, tools, setup, and CLI with 100% test passing rate across `pytest` and `unittest`.
-- **Rich Terminal UI & Web App**: Interactive CLI with animated ASCII waveforms, dynamic auto-scrolling dialogue, and a modern React Web UI single-page application.
+- **Comprehensive Unit Test Suite**: 193 deterministic, 100% offline unit tests (with all LLM/Ollama HTTP calls simulated and enforced by a global pytest guard) covering core services, tools, setup, audit regressions, and CLI across `pytest` and `unittest`.
+- **Rich Terminal UI & Headless API**: Interactive CLI with animated ASCII waveforms, dynamic auto-scrolling dialogue, and a FastAPI + WebRTC backend service.
 
 ---
 
@@ -188,21 +188,15 @@ run-with-emotion.bat
   4. Non-neutral voice states automatically offload from RAM when idle beyond `--offload-idle <seconds>` (default `120s`) and reload on demand in milliseconds, while `neutral` stays resident.
 - **Verbose Latency Profiling**: Pass `--verbose` or `-v` (e.g. `./run-with-emotion.sh --verbose`) to display a live latency timeline panel comparing turn latency against README target benchmarks, along with a turn breakdown on exit.
 
-### 4. Headless HTTP API & Web App UI
+### 4. Headless HTTP API
 Start the FastAPI backend service:
 ```bash
 uv run python -m services.api.app
 ```
 Interactive Swagger docs: `http://localhost:3000/docs`.
 
-Start the React Web UI:
-```bash
-bash ./tools/webapp/start.sh
-```
-Or open `http://localhost:3000/ui` when the API server is running with the built bundle. See [tools/webapp/README.md](tools/webapp/README.md).
-
 ### 5. Running Unit Tests
-Waffle Audio features a comprehensive 200+ test suite with 100% pass rate:
+Waffle Audio features a comprehensive 193-test suite with 100% pass rate (all LLM and external HTTP calls are simulated and guarded offline via `tests/conftest.py`):
 ```bash
 # Run complete test suite with pytest
 PYTHONPATH=. uv run pytest tests/
@@ -237,8 +231,6 @@ uv run python -m unittest discover tests
 │   ├── tools/              # MCP client manager, search engine & bridge phrases
 │   ├── api/                # FastAPI HTTP service & endpoints
 │   └── pipeline.py         # Unified in-process async pipeline
-├── tools/
-│   └── webapp/             # React SPA web application (Vite, WebRTC, voice controls)
 ├── docs/                   # Detailed documentation guides
 │   ├── setup.md            # Prerequisites & system installation
 │   ├── running.md          # CLI usage, trigger mode & API guide
@@ -249,7 +241,8 @@ uv run python -m unittest discover tests
 │   ├── benchmarks.md       # Latency benchmarks & profiling guide
 │   └── voice-cloning.md    # Custom voice cloning walkthrough
 ├── cloned_voices/          # User-saved .safetensors voice embeddings
-├── tests/                  # 111 unit tests covering all core services & tools
+├── tests/                  # 193 unit tests (all LLM calls simulated & guarded)
+├── CHANGELOG.md            # Release notes and change history
 └── pyproject.toml          # uv project dependencies (Python 3.11)
 ```
 
@@ -265,3 +258,4 @@ uv run python -m unittest discover tests
 - **[Tools & MCP](docs/tools-and-mcp.md)**: Installing tools, DuckDuckGo search fallback, and bridge phrases.
 - **[Performance Benchmarks](docs/benchmarks.md)**: Turn breakdowns, hardware profiling, and latency comparisons.
 - **[Voice Cloning](docs/voice-cloning.md)**: Cloning custom voices from mic or audio files.
+- **[Changelog](CHANGELOG.md)**: Detailed history of features, security hardening, and fixes.
