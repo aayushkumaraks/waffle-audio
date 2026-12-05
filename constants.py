@@ -5,8 +5,13 @@
 # live here so they can be changed in one place.
 # ---------------------------------------------------------------------------
 
+import logging
 import os
 from pathlib import Path
+
+_logger = logging.getLogger(__name__)
+_TRUTHY = {"1", "true", "yes", "on"}
+_ALLOWED_VOICE_EXTENSIONS = {".safetensors", ".wav", ".mp3", ".flac", ".ogg"}
 
 
 def _load_env_file(filepath: Path | str = ".env") -> None:
@@ -38,8 +43,8 @@ def _load_env_file(filepath: Path | str = ".env") -> None:
                         value = value[1:-1]
                     if key not in os.environ:
                         os.environ[key] = value
-    except Exception:
-        pass
+    except Exception as exc:
+        _logger.warning("Failed to load .env file %s: %s", env_path, exc)
 
 
 # Load .env before defining any constants
@@ -56,6 +61,33 @@ def _int_from_env(name: str, default: int) -> int:
     except ValueError as exc:
         raise ValueError(f"Environment variable {name} must be an integer.") from exc
 
+
+def _float_from_env(name: str, default: float) -> float:
+    value = os.getenv(name)
+    if value is None:
+        return default
+
+    try:
+        return float(value)
+    except ValueError as exc:
+        raise ValueError(f"Environment variable {name} must be a float.") from exc
+
+
+def _bool_from_env(name: str, default: bool = False) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in _TRUTHY
+
+
+def _audio_device_from_env(name: str) -> int | str | None:
+    value = os.getenv(name, "").strip()
+    if not value or value.lower() in {"default", "none"}:
+        return None
+    if value.isdigit():
+        return int(value)
+    return value
+
 # ---------------------------------------------------------------------------
 # Personalization & User Identity (Loaded from .env or empty defaults)
 # ---------------------------------------------------------------------------
@@ -64,23 +96,14 @@ USER_NAME: str = os.getenv("USER_NAME", "").strip()
 USER_LOCATION: str = os.getenv("USER_LOCATION", "").strip()
 USER_TIMEZONE: str = os.getenv("USER_TIMEZONE", "").strip()
 ASSISTANT_NAME: str = os.getenv("ASSISTANT_NAME", "Waffle").strip()
-TRIGGER_MODE: bool = os.getenv("VOICECHAT_TRIGGER_MODE", "false").lower() in ("true", "1", "yes")
+TRIGGER_MODE: bool = _bool_from_env("VOICECHAT_TRIGGER_MODE", False)
 
 # ---------------------------------------------------------------------------
 # Audio Hardware Configuration
 # ---------------------------------------------------------------------------
 
-AUDIO_INPUT_DEVICE: int | str | None = os.getenv("AUDIO_INPUT_DEVICE", "").strip() or None
-if isinstance(AUDIO_INPUT_DEVICE, str) and AUDIO_INPUT_DEVICE.lower() in {"default", "none", ""}:
-    AUDIO_INPUT_DEVICE = None
-elif isinstance(AUDIO_INPUT_DEVICE, str) and AUDIO_INPUT_DEVICE.isdigit():
-    AUDIO_INPUT_DEVICE = int(AUDIO_INPUT_DEVICE)
-
-AUDIO_OUTPUT_DEVICE: int | str | None = os.getenv("AUDIO_OUTPUT_DEVICE", "").strip() or None
-if isinstance(AUDIO_OUTPUT_DEVICE, str) and AUDIO_OUTPUT_DEVICE.lower() in {"default", "none", ""}:
-    AUDIO_OUTPUT_DEVICE = None
-elif isinstance(AUDIO_OUTPUT_DEVICE, str) and AUDIO_OUTPUT_DEVICE.isdigit():
-    AUDIO_OUTPUT_DEVICE = int(AUDIO_OUTPUT_DEVICE)
+AUDIO_INPUT_DEVICE: int | str | None = _audio_device_from_env("AUDIO_INPUT_DEVICE")
+AUDIO_OUTPUT_DEVICE: int | str | None = _audio_device_from_env("AUDIO_OUTPUT_DEVICE")
 
 # ---------------------------------------------------------------------------
 # External Tokens & Keys
@@ -105,16 +128,16 @@ OLLAMA_NUM_CTX: int = _int_from_env("OLLAMA_NUM_CTX", 4096)
 # ---------------------------------------------------------------------------
 
 MCP_CONFIG_PATH: Path = Path(os.getenv("VOICECHAT_MCP_CONFIG", "mcp_servers.json"))
-TOOLS_ENABLED: bool = os.getenv("VOICECHAT_TOOLS_ENABLED", "false").lower() in {"1", "true", "yes", "on"}
-DUCKDUCKGO_SEARCH_ENABLED: bool = os.getenv("VOICECHAT_DDGS_ENABLED", "true").lower() in {"1", "true", "yes", "on"}
+TOOLS_ENABLED: bool = _bool_from_env("VOICECHAT_TOOLS_ENABLED", False)
+DUCKDUCKGO_SEARCH_ENABLED: bool = _bool_from_env("VOICECHAT_DDGS_ENABLED", True)
 DUCKDUCKGO_MAX_RESULTS: int = _int_from_env("VOICECHAT_DDGS_MAX_RESULTS", 4)
-FILLER_PHRASES_ENABLED: bool = os.getenv("VOICECHAT_FILLER_PHRASES_ENABLED", "true").lower() in {"1", "true", "yes", "on"}
+FILLER_PHRASES_ENABLED: bool = _bool_from_env("VOICECHAT_FILLER_PHRASES_ENABLED", True)
 
 # ---------------------------------------------------------------------------
 # Context Compactor (Asynchronous Background Conversation Compaction)
 # ---------------------------------------------------------------------------
 
-CONTEXT_COMPACTOR_ENABLED: bool = os.getenv("VOICECHAT_COMPACTOR_ENABLED", "true").lower() in {"1", "true", "yes", "on"}
+CONTEXT_COMPACTOR_ENABLED: bool = _bool_from_env("VOICECHAT_COMPACTOR_ENABLED", True)
 # Trigger compaction when history reaches or exceeds this number of turns (turn = user+assistant pair)
 CONTEXT_COMPACTOR_MAX_TURNS: int = _int_from_env("VOICECHAT_COMPACTOR_MAX_TURNS", 6)
 # Trigger compaction if total characters across history exceeds this limit (~500-700 tokens)
@@ -122,7 +145,7 @@ CONTEXT_COMPACTOR_CHAR_LIMIT: int = _int_from_env("VOICECHAT_COMPACTOR_CHAR_LIMI
 # Recent turns (pairs) to always preserve verbatim at the end of the history
 CONTEXT_COMPACTOR_PRESERVE_TURNS: int = _int_from_env("VOICECHAT_COMPACTOR_PRESERVE_TURNS", 2)
 # When false (default), uses fast non-blocking heuristic summarizer to prevent Ollama inference contention
-CONTEXT_COMPACTOR_USE_LLM: bool = os.getenv("VOICECHAT_COMPACTOR_USE_LLM", "false").lower() in {"1", "true", "yes", "on"}
+CONTEXT_COMPACTOR_USE_LLM: bool = _bool_from_env("VOICECHAT_COMPACTOR_USE_LLM", False)
 
 
 
@@ -130,8 +153,8 @@ CONTEXT_COMPACTOR_USE_LLM: bool = os.getenv("VOICECHAT_COMPACTOR_USE_LLM", "fals
 # Sentence Gate (silence interval before LLM invocation)
 # ---------------------------------------------------------------------------
 
-SENTENCE_GATE_GAP_TIMEOUT: float = float(os.getenv("VOICECHAT_GAP_TIMEOUT", "0.5"))
-SENTENCE_GATE_QUICK_FIRE_TIMEOUT: float = float(os.getenv("VOICECHAT_QUICK_FIRE_TIMEOUT", "0.25"))
+SENTENCE_GATE_GAP_TIMEOUT: float = _float_from_env("VOICECHAT_GAP_TIMEOUT", 0.5)
+SENTENCE_GATE_QUICK_FIRE_TIMEOUT: float = _float_from_env("VOICECHAT_QUICK_FIRE_TIMEOUT", 0.25)
 
 # ---------------------------------------------------------------------------
 # Barge-in / echo cancellation (experimental, opt-in)
@@ -143,30 +166,8 @@ SENTENCE_GATE_QUICK_FIRE_TIMEOUT: float = float(os.getenv("VOICECHAT_QUICK_FIRE_
 # canceller cannot fully remove loudspeaker echo.
 # ---------------------------------------------------------------------------
 
-_TRUTHY = {"1", "true", "yes", "on"}
-
-BARGE_IN_ENABLED: bool = os.getenv("VOICECHAT_BARGE_IN_ENABLED", "false").lower() in _TRUTHY
-AEC_ENABLED: bool = os.getenv("VOICECHAT_AEC_ENABLED", "false").lower() in _TRUTHY
-
-# ---------------------------------------------------------------------------
-# Kokoro TTS -- local model files
-# ---------------------------------------------------------------------------
-
-TTS_MODEL_PATH: str = "voiceModels/kokoro-v1.0.onnx"
-TTS_VOICES_PATH: str = "voiceModels/voices-v1.0.bin"
-
-# ---------------------------------------------------------------------------
-# Kokoro TTS -- download URLs (used by standalone test/setup scripts)
-# ---------------------------------------------------------------------------
-
-KOKORO_MODEL_DOWNLOAD_URL: str = (
-    "https://github.com/thewh1teagle/kokoro-onnx/releases/latest/download/"
-    "kokoro-v1.0.onnx"
-)
-KOKORO_VOICES_DOWNLOAD_URL: str = (
-    "https://github.com/thewh1teagle/kokoro-onnx/releases/latest/download/"
-    "voices-v1.0.bin"
-)
+BARGE_IN_ENABLED: bool = _bool_from_env("VOICECHAT_BARGE_IN_ENABLED", False)
+AEC_ENABLED: bool = _bool_from_env("VOICECHAT_AEC_ENABLED", False)
 
 
 # ---------------------------------------------------------------------------
@@ -174,7 +175,6 @@ KOKORO_VOICES_DOWNLOAD_URL: str = (
 # ---------------------------------------------------------------------------
 
 TTS_BACKEND: str = os.getenv("VOICECHAT_TTS_BACKEND", "pocket").lower()
-# TTS_BACKEND: str = os.getenv("VOICECHAT_TTS_BACKEND", "kokoro").lower()
 KOKORO_MODEL_PATH: str = "voiceModels/kokoro-v1.0.onnx"
 KOKORO_VOICES_PATH: str = "voiceModels/voices-v1.0.bin"
 KOKORO_DEFAULT_VOICE: str = "af_sarah"
@@ -186,9 +186,7 @@ POCKET_TTS_CACHE_DIR: str = os.getenv(
     "VOICECHAT_POCKET_TTS_CACHE_DIR", "voiceModels/pocket-tts-cache"
 )
 CLONED_VOICES_DIR: Path = Path(os.getenv("VOICECHAT_CLONED_VOICES_DIR", "cloned_voices"))
-TTS_QUANTIZE: bool = os.getenv("VOICECHAT_TTS_QUANTIZE", "false").lower() in {
-    "1", "true", "yes", "on"
-}
+TTS_QUANTIZE: bool = _bool_from_env("VOICECHAT_TTS_QUANTIZE", False)
 
 
 def list_cloned_voices(directory: Path | str | None = None) -> list[str]:
@@ -203,28 +201,52 @@ def list_cloned_voices(directory: Path | str | None = None) -> list[str]:
     )
 
 
-def resolve_voice_spec(voice: str | None, default: str = POCKET_TTS_DEFAULT_VOICE) -> str:
-    """Resolve a voice name or file path for TTS engines.
+def resolve_voice_spec(
+    voice: str | None,
+    default: str = POCKET_TTS_DEFAULT_VOICE,
+    *,
+    allow_external_path: bool = False,
+) -> str:
+    """Resolve a voice name or cloned-voice file path for TTS engines.
 
-    If given a name matching an existing cloned voice in CLONED_VOICES_DIR or an
-    existing file path, returns the resolved file path string. Otherwise returns
-    the voice name/identifier.
+    Restricts local file resolution to ``CLONED_VOICES_DIR`` by default to
+    prevent path traversal and arbitrary file probing. Set
+    ``allow_external_path=True`` only for trusted CLI file arguments.
     """
     v = (voice or "").strip()
     if not v:
         v = default
 
-    direct_path = Path(v)
-    if direct_path.is_file():
-        return str(direct_path.resolve())
+    if "\x00" in v:
+        raise ValueError("Voice specifier must not contain null bytes.")
 
-    safetensors_path = CLONED_VOICES_DIR / f"{v}.safetensors"
-    if safetensors_path.is_file():
-        return str(safetensors_path.resolve())
+    candidate = Path(v)
+    if ".." in candidate.parts:
+        raise ValueError(f"Path traversal is not allowed in voice specifier: {v!r}")
 
-    named_file = CLONED_VOICES_DIR / v
-    if named_file.is_file():
-        return str(named_file.resolve())
+    if allow_external_path and candidate.is_file():
+        resolved = candidate.resolve()
+        if resolved.suffix.lower() not in _ALLOWED_VOICE_EXTENSIONS:
+            raise ValueError(f"Unsupported voice file extension: {resolved.suffix!r}")
+        return str(resolved)
+
+    # Reject absolute paths or path separators when external paths are disallowed
+    if not allow_external_path and (candidate.is_absolute() or "/" in v or "\\" in v):
+        raise ValueError(f"External file paths are not allowed in voice specifier: {v!r}")
+
+    cloned_root = CLONED_VOICES_DIR.resolve()
+
+    safetensors_path = (cloned_root / f"{v}.safetensors").resolve()
+    if safetensors_path.is_relative_to(cloned_root) and safetensors_path.is_file():
+        return str(safetensors_path)
+
+    named_file = (cloned_root / v).resolve()
+    if (
+        named_file.is_relative_to(cloned_root)
+        and named_file.is_file()
+        and named_file.suffix.lower() in _ALLOWED_VOICE_EXTENSIONS
+    ):
+        return str(named_file)
 
     return v
 
@@ -232,16 +254,12 @@ def resolve_voice_spec(voice: str | None, default: str = POCKET_TTS_DEFAULT_VOIC
 # HTTP API
 # ---------------------------------------------------------------------------
 
-API_HOST: str = os.getenv("VOICECHAT_API_HOST", "0.0.0.0")
+API_HOST: str = os.getenv("VOICECHAT_API_HOST", "127.0.0.1")
 API_PORT: int = _int_from_env("VOICECHAT_API_PORT", 3000)
 
-# Browser origins allowed to call the API during local development and when
-# the SPA is served separately. Same-origin production (/ui) does not require
-# a CORS entry. Override this with a comma-separated list in production.
+# Browser origins allowed to call the API. Empty string disables CORS.
 API_CORS_ALLOW_ORIGINS: str = os.getenv(
     "VOICECHAT_CORS_ALLOW_ORIGINS",
-    "http://localhost:5173,http://127.0.0.1:5173,"
-    "http://localhost:4173,http://127.0.0.1:4173,"
     "http://localhost:3000,http://127.0.0.1:3000,"
     "http://localhost:8000,http://127.0.0.1:8000",
 )
@@ -250,7 +268,7 @@ API_CORS_ALLOW_ORIGINS: str = os.getenv(
 # Benchmarking & Performance Profiling
 # ---------------------------------------------------------------------------
 
-_BENCHMARK_FLAG: bool = os.getenv("BENCHMARK_ENABLED", "false").lower() in ("true", "1", "yes")
+_BENCHMARK_FLAG: bool = _bool_from_env("BENCHMARK_ENABLED", False)
 
 
 def is_benchmark_enabled() -> bool:

@@ -126,6 +126,7 @@ class SentenceGate:
 
         self._buffer: list[str] = []
         self._pending_timer: threading.Timer | None = None
+        self._timer_gen: int = 0
         self._lock = threading.Lock()
 
     # ------------------------------------------------------------------
@@ -140,6 +141,7 @@ class SentenceGate:
         utterance is still dispatched once speech ceases.
         """
         with self._lock:
+            self._timer_gen += 1
             if self._pending_timer is not None:
                 self._pending_timer.cancel()
                 self._pending_timer = None
@@ -147,7 +149,8 @@ class SentenceGate:
             if self._buffer:
                 accumulated = " ".join(self._buffer)
                 delay = self._compute_delay(accumulated)
-                timer = threading.Timer(delay, self._fire)
+                gen = self._timer_gen
+                timer = threading.Timer(delay, self._fire, args=(gen,))
                 timer.daemon = True
                 timer.start()
                 self._pending_timer = timer
@@ -164,12 +167,14 @@ class SentenceGate:
 
             accumulated = " ".join(self._buffer)
 
+            self._timer_gen += 1
             if self._pending_timer is not None:
                 self._pending_timer.cancel()
 
             score = _completeness_score(accumulated)
             delay = self._compute_delay(accumulated)
-            timer = threading.Timer(delay, self._fire)
+            gen = self._timer_gen
+            timer = threading.Timer(delay, self._fire, args=(gen,))
             timer.daemon = True
             timer.start()
             self._pending_timer = timer
@@ -184,6 +189,7 @@ class SentenceGate:
     def cancel(self) -> None:
         """Cancel any pending callback and clear the buffer (call on shutdown)."""
         with self._lock:
+            self._timer_gen += 1
             if self._pending_timer is not None:
                 self._pending_timer.cancel()
                 self._pending_timer = None
@@ -193,17 +199,19 @@ class SentenceGate:
     # Internal
     # ------------------------------------------------------------------
 
-    def _fire(self) -> None:
+    def _fire(self, gen: int | None = None) -> None:
         with self._lock:
+            if gen is not None and gen != self._timer_gen:
+                return
             if not self._buffer:
                 self._pending_timer = None
                 return
             text = " ".join(self._buffer)
             self._buffer.clear()
             self._pending_timer = None
+            score = _completeness_score(text)
+            self._history.append(score)
 
-        score = _completeness_score(text)
-        self._history.append(score)
         if is_benchmark_enabled():
             logger.info(
                 "[GATE BENCHMARK] SentenceGate silence timer fired (score=%.2f, words=%d): '%s'",
@@ -211,7 +219,10 @@ class SentenceGate:
                 len(text.split()),
                 text,
             )
-        self._callback(text)
+        try:
+            self._callback(text)
+        except Exception:
+            logger.exception("SentenceGate callback failed.")
 
     def _compute_delay(self, accumulated_text: str) -> float:
         """Return the silence timeout to use given the current buffer state."""
@@ -304,29 +315,22 @@ class ClauseChunker:
         if not words:
             return None
 
-        # Check sentence terminal boundaries first
-        sent_match = self._SENTENCE_END_RE.search(subtext)
-        if sent_match:
-            chunk_words = subtext[:sent_match.end()].split()
-            min_w = self._first_chunk_min_words if is_first else self._sentence_min_words
-            if len(chunk_words) >= min_w:
+        # Check sentence terminal boundaries first (iterate all matches so short openers don't stall)
+        sent_min_w = self._first_chunk_min_words if is_first else self._sentence_min_words
+        for sent_match in self._SENTENCE_END_RE.finditer(subtext):
+            if len(subtext[:sent_match.end()].split()) >= sent_min_w:
                 return sent_match.end()
 
         # Check intermediate clause punctuation: , ; : — --
-        clause_match = self._CLAUSE_PUNCT_RE.search(subtext)
-        if clause_match:
-            chunk_words = subtext[:clause_match.end()].split()
-            min_w = self._first_chunk_min_words if is_first else self._clause_min_words
-            if len(chunk_words) >= min_w:
+        clause_min_w = self._first_chunk_min_words if is_first else self._clause_min_words
+        for clause_match in self._CLAUSE_PUNCT_RE.finditer(subtext):
+            if len(subtext[:clause_match.end()].split()) >= clause_min_w:
                 return clause_match.end()
 
         # Check coordinating conjunctions (and, but, because, etc.)
-        min_conj_words = self._first_chunk_min_words if is_first else self._clause_min_words
-        if len(words) >= min_conj_words + 2:
-            conj_match = self._CONJUNCTION_RE.search(subtext)
-            if conj_match:
-                prefix = subtext[:conj_match.start()]
-                if len(prefix.split()) >= min_conj_words:
+        if len(words) >= clause_min_w + 2:
+            for conj_match in self._CONJUNCTION_RE.finditer(subtext):
+                if len(subtext[:conj_match.start()].split()) >= clause_min_w:
                     return conj_match.start()
 
         return None

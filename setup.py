@@ -9,10 +9,14 @@ Prompts for:
 from __future__ import annotations
 
 import argparse
+import getpass
 import os
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
+
+from constants import list_cloned_voices
 
 # ANSI colors if rich is unavailable
 BOLD = "\033[1m"
@@ -53,16 +57,12 @@ def _detect_best_ollama_url() -> str:
     if wsl_ip:
         candidates.append(f"http://{wsl_ip}:11434")
 
-    # Probe candidates with quick curl
+    # Probe candidates with HTTP status check
     for url in candidates:
         try:
-            res = subprocess.run(
-                ["curl", "-s", "--max-time", "1", f"{url}/api/tags"],
-                capture_output=True,
-                timeout=1.5,
-            )
-            if res.returncode == 0:
-                return url
+            with urllib.request.urlopen(f"{url}/api/tags", timeout=1.5) as resp:
+                if resp.status == 200:
+                    return url
         except Exception:
             pass
 
@@ -92,13 +92,28 @@ def _list_microphones() -> list[tuple[int | str, str]]:
 def _list_voices() -> list[str]:
     """List available voices including cloned voices."""
     voices = ["anna", "af_sarah"]
-    cloned_dir = Path("cloned_voices")
-    if cloned_dir.is_dir():
-        for p in sorted(cloned_dir.glob("*.safetensors")):
-            if p.is_file() and not p.name.startswith("."):
-                if p.stem not in voices:
-                    voices.append(p.stem)
+    for voice_name in list_cloned_voices():
+        if voice_name not in voices:
+            voices.append(voice_name)
     return voices
+
+
+def _sanitize_env_value(value: str) -> str:
+    """Strip newlines and escape backslashes/quotes for safe double-quoted .env output."""
+    cleaned = value.replace("\r", "").replace("\n", "")
+    cleaned = cleaned.replace("\\", "\\\\").replace('"', '\\"')
+    return cleaned
+
+
+def prompt_secret(question: str, non_interactive: bool = False) -> str:
+    """Prompt for a secret without echoing characters to the terminal."""
+    if non_interactive:
+        return ""
+    try:
+        return getpass.getpass(f"{BOLD}{CYAN}{question}{RESET} [hidden, leave blank to skip]: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return ""
 
 
 def prompt_with_default(question: str, default: str, non_interactive: bool = False) -> str:
@@ -124,7 +139,14 @@ def prompt_without_default(question: str, non_interactive: bool = False) -> str:
         return ""
 
 
-def run_setup(env_path: Path = Path(".env"), force: bool = False, non_interactive: bool = False) -> None:
+_DEFAULT_ENV_PATH = Path(__file__).resolve().parent / ".env"
+
+
+def run_setup(
+    env_path: Path = _DEFAULT_ENV_PATH,
+    force: bool = False,
+    non_interactive: bool = False,
+) -> None:
     """Execute the interactive setup wizard and write configuration to .env."""
     if env_path.is_file() and not force:
         print(f"{GREEN}✓ Existing configuration found at {env_path.resolve()}. Skipping setup.{RESET}")
@@ -177,9 +199,8 @@ def run_setup(env_path: Path = Path(".env"), force: bool = False, non_interactiv
     ollama_url = prompt_with_default("  Ollama Runtime URL", default_ollama_url, non_interactive)
     ollama_model = prompt_with_default("  Ollama Model Name", "qwen3.5:4b", non_interactive)
 
-    github_token = prompt_with_default(
+    github_token = prompt_secret(
         "  GitHub Personal Access Token (for GitHub MCP tool, optional)",
-        "",
         non_interactive,
     )
 
@@ -192,27 +213,36 @@ def run_setup(env_path: Path = Path(".env"), force: bool = False, non_interactiv
 # ==============================================================================
 
 # User Personalization (No defaults)
-USER_NAME="{user_name}"
-USER_LOCATION="{user_location}"
-USER_TIMEZONE="{user_timezone}"
+USER_NAME="{_sanitize_env_value(user_name)}"
+USER_LOCATION="{_sanitize_env_value(user_location)}"
+USER_TIMEZONE="{_sanitize_env_value(user_timezone)}"
 
 # Assistant Identity & Voice (Defaults provided)
-ASSISTANT_NAME="{assistant_name}"
-VOICECHAT_TTS_VOICE="{assistant_voice}"
+ASSISTANT_NAME="{_sanitize_env_value(assistant_name)}"
+VOICECHAT_TTS_VOICE="{_sanitize_env_value(assistant_voice)}"
 
 # Audio Hardware (Defaults provided)
-AUDIO_INPUT_DEVICE="{mic_choice}"
+AUDIO_INPUT_DEVICE="{_sanitize_env_value(mic_choice)}"
 AUDIO_OUTPUT_DEVICE="default"
 
 # LLM & Ollama Runtime (Defaults provided)
-OLLAMA_BASE_URL="{ollama_url}"
-OLLAMA_MODEL="{ollama_model}"
+OLLAMA_BASE_URL="{_sanitize_env_value(ollama_url)}"
+OLLAMA_MODEL="{_sanitize_env_value(ollama_model)}"
 
 # External Tokens & Tools (Defaults provided)
-GITHUB_PERSONAL_ACCESS_TOKEN="{github_token}"
+GITHUB_PERSONAL_ACCESS_TOKEN="{_sanitize_env_value(github_token)}"
 """
 
-    env_path.write_text(env_content, encoding="utf-8")
+    fd = os.open(str(env_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(env_content)
+    except Exception:
+        raise
+    try:
+        os.chmod(env_path, 0o600)
+    except OSError:
+        pass
     print(f"\n{BOLD}{GREEN}✓ Configuration saved successfully to {env_path.resolve()}!{RESET}")
     print(f"{CYAN}You can edit .env anytime or re-run setup with: {BOLD}python setup.py --force{RESET}\n")
 

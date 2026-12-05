@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -15,10 +17,42 @@ from constants import (
     TOOLS_ENABLED,
     is_benchmark_enabled,
 )
-from .mcp_client import MCPClientManager, MCPServerConfig, MCPToolDefinition
+from .mcp_client import (
+    MCPClientManager,
+    MCPServerConfig,
+    MCPToolDefinition,
+    _validate_sse_url,
+    _validate_stdio_command,
+)
 from .search import DuckDuckGoSearch
 
 logger = logging.getLogger(__name__)
+
+_SECRET_KEY_PATTERN = re.compile(r"(token|secret|key|password|auth|credential)", re.I)
+
+
+def _redact_env(env: dict[str, str]) -> dict[str, str]:
+    redacted: dict[str, str] = {}
+    for k, v in env.items():
+        if _SECRET_KEY_PATTERN.search(k) and v and not (v.startswith("${") and v.endswith("}")):
+            redacted[k] = "***REDACTED***"
+        else:
+            redacted[k] = v
+    return redacted
+
+
+def _write_config_atomic(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 class ToolManager:
@@ -43,29 +77,17 @@ class ToolManager:
         # tool_name -> (server_config, tool_definition)
         self._tools: dict[str, tuple[MCPServerConfig, MCPToolDefinition]] = {}
         self._initialized = False
+        self._last_execution_info: dict[str, Any] = {}
 
-    def initialize(self) -> None:
-        """Load configuration and discover available MCP tools."""
-        with self._lock:
-            self._load_config()
-            self._discover_all_tools()
-            self._initialized = True
-
-    def refresh(self) -> None:
-        """Reload configuration and rediscover all tools."""
-        self.initialize()
-
-    def _load_config(self) -> None:
-        """Read MCP configuration from disk."""
-        self._servers.clear()
+    def _read_config_from_disk(self) -> tuple[dict[str, MCPServerConfig], dict[str, Any]]:
+        """Read MCP configuration from disk without holding self._lock."""
+        servers: dict[str, MCPServerConfig] = {}
         if not self.config_path.exists():
-            # Create empty template if it does not exist
             try:
-                self.config_path.parent.mkdir(parents=True, exist_ok=True)
-                self.config_path.write_text(json.dumps({"mcpServers": {}}, indent=2))
+                _write_config_atomic(self.config_path, {"mcpServers": {}})
             except Exception as exc:
                 logger.warning("Could not create empty MCP config at %s: %s", self.config_path, exc)
-            return
+            return servers, {"mcpServers": {}}
 
         try:
             raw_text = self.config_path.read_text(encoding="utf-8")
@@ -73,7 +95,7 @@ class ToolManager:
             servers_data = data.get("mcpServers", {})
 
             for name, cfg in servers_data.items():
-                self._servers[name] = MCPServerConfig(
+                servers[name] = MCPServerConfig(
                     name=name,
                     command=cfg.get("command"),
                     args=cfg.get("args", []),
@@ -81,25 +103,55 @@ class ToolManager:
                     url=cfg.get("url"),
                     headers=cfg.get("headers", {}),
                 )
-            logger.info("Loaded %d MCP server configurations from %s.", len(self._servers), self.config_path)
+            logger.info("Loaded %d MCP server configurations from %s.", len(servers), self.config_path)
+            return servers, data
         except Exception as exc:
             logger.error("Failed to parse MCP config from %s: %s", self.config_path, exc)
+            return servers, {"mcpServers": {}}
 
-    def _discover_all_tools(self) -> None:
-        """Query each configured MCP server for its exposed tools."""
-        self._tools.clear()
+    def _discover_tools_for_servers(
+        self, servers: dict[str, MCPServerConfig]
+    ) -> dict[str, tuple[MCPServerConfig, MCPToolDefinition]]:
+        """Discover tools outside self._lock to avoid blocking concurrent callers."""
+        discovered: dict[str, tuple[MCPServerConfig, MCPToolDefinition]] = {}
         if not self.enable_tools:
             logger.info("Tool calling is disabled via configuration.")
-            return
+            return discovered
 
-        for name, server_cfg in self._servers.items():
+        for name, server_cfg in servers.items():
             try:
                 tools = self.mcp_client.list_tools_sync(server_cfg)
                 for tool in tools:
-                    self._tools[tool.name] = (server_cfg, tool)
+                    discovered[tool.name] = (server_cfg, tool)
                 logger.info("Discovered %d tools from MCP server '%s'.", len(tools), name)
             except Exception as exc:
                 logger.warning("Failed to discover tools from MCP server '%s': %s", name, exc)
+        return discovered
+
+    def initialize(self, force: bool = False) -> None:
+        """Load configuration and discover available MCP tools without holding lock over I/O."""
+        if not force:
+            with self._lock:
+                if self._initialized:
+                    return
+        servers, _ = self._read_config_from_disk()
+        discovered = self._discover_tools_for_servers(servers)
+        with self._lock:
+            self._servers = servers
+            self._tools = discovered
+            self._initialized = True
+
+    def _ensure_initialized(self) -> None:
+        self.initialize(force=False)
+
+    def refresh(self) -> None:
+        """Reload configuration and rediscover all tools."""
+        self.initialize(force=True)
+
+    def _load_config(self) -> None:
+        """Reload MCP configuration from disk into self._servers."""
+        servers, _ = self._read_config_from_disk()
+        self._servers = servers
 
     @property
     def installed_tool_names(self) -> set[str]:
@@ -112,12 +164,8 @@ class ToolManager:
         if not self.enable_tools:
             return []
 
+        self._ensure_initialized()
         with self._lock:
-            if not self._initialized:
-                self._load_config()
-                self._discover_all_tools()
-                self._initialized = True
-
             tools_list: list[dict[str, Any]] = []
 
             # 1. Add all discovered MCP tools
@@ -163,12 +211,8 @@ class ToolManager:
 
     def get_server_tools(self, server_name: str) -> list[dict[str, Any]]:
         """Return tool definitions belonging to a specific MCP server."""
+        self._ensure_initialized()
         with self._lock:
-            if not self._initialized:
-                self._load_config()
-                self._discover_all_tools()
-                self._initialized = True
-
             res = []
             for tool_name, (server_cfg, tool_def) in self._tools.items():
                 if server_cfg.name == server_name:
@@ -244,7 +288,13 @@ class ToolManager:
     @property
     def last_execution_info(self) -> dict[str, Any]:
         """Return latency and metadata for the most recently executed tool."""
-        return getattr(self, "_last_execution_info", {}).copy()
+        with self._lock:
+            return self._last_execution_info.copy()
+
+    def _run_search_or_disabled(self, query: str) -> str:
+        if not self.enable_search:
+            return "Web search is disabled via configuration."
+        return self.search.search(str(query))
 
     def execute_tool(self, name: str, arguments: dict[str, Any] | None = None) -> str:
         """Execute a tool by name, with automatic DuckDuckGo fallback and benchmark timing."""
@@ -262,15 +312,15 @@ class ToolManager:
         if name == "duckduckgo_search":
             server_name = "built-in"
             query = self._build_search_query(name, args)
-            result = self.search.search(str(query))
+            result = self._run_search_or_disabled(query)
 
         else:
             # 2. Check if tool is provided by an installed MCP server
             with self._lock:
-                if not self._initialized and not self._tools:
-                    self._load_config()
-                    self._discover_all_tools()
-                    self._initialized = True
+                needs_init = not self._initialized and not self._tools
+            if needs_init:
+                self.initialize()
+            with self._lock:
                 tool_entry = self._tools.get(name)
 
             if tool_entry is not None:
@@ -296,8 +346,10 @@ class ToolManager:
                             raw_result[:100],
                         )
                         fallback_used = True
+                        status = "FALLBACK"
+                        server_name = "duckduckgo_fallback"
                         query = self._build_search_query(name, args)
-                        result = self.search.search(str(query))
+                        result = self._run_search_or_disabled(query)
                     else:
                         result = raw_result
                 except Exception as exc:
@@ -309,8 +361,9 @@ class ToolManager:
                     )
                     fallback_used = True
                     status = "FALLBACK"
+                    server_name = "duckduckgo_fallback"
                     query = self._build_search_query(name, args)
-                    fallback = self.search.search(str(query))
+                    fallback = self._run_search_or_disabled(query)
                     result = f"[Tool '{name}' error: {exc}]\nFallback DuckDuckGo Search:\n{fallback}"
             else:
                 # 3. No installed tool matches this function -> Fallback to DuckDuckGo search!
@@ -319,16 +372,17 @@ class ToolManager:
                     name,
                 )
                 fallback_used = True
+                status = "FALLBACK"
                 server_name = "duckduckgo_fallback"
                 query = self._build_search_query(name, args)
-                ddg_result = self.search.search(str(query))
+                ddg_result = self._run_search_or_disabled(query)
                 result = (
                     f"No installed tool matching function '{name}'. "
                     f"DuckDuckGo search results for '{query}':\n{ddg_result}"
                 )
 
         elapsed = time.perf_counter() - t_start
-        self._last_execution_info = {
+        exec_info = {
             "name": name,
             "arguments": args,
             "duration": round(elapsed, 4),
@@ -339,6 +393,8 @@ class ToolManager:
             "result_len": len(result),
             "result_preview": result[:120] if result else "",
         }
+        with self._lock:
+            self._last_execution_info = exec_info
 
         if is_benchmark_enabled():
             logger.info(
@@ -364,9 +420,10 @@ class ToolManager:
     # ------------------------------------------------------------------
 
     def list_installed_servers(self) -> dict[str, dict[str, Any]]:
-        """Return the dictionary of configured servers and their current status."""
+        """Return the dictionary of configured servers (with secrets redacted)."""
+        servers, _ = self._read_config_from_disk()
         with self._lock:
-            self._load_config()
+            self._servers = servers
             result: dict[str, dict[str, Any]] = {}
             for name, cfg in self._servers.items():
                 server_tools = [
@@ -375,7 +432,7 @@ class ToolManager:
                 result[name] = {
                     "command": cfg.command,
                     "args": cfg.args,
-                    "env": cfg.env,
+                    "env": _redact_env(cfg.env),
                     "url": cfg.url,
                     "tools": server_tools,
                 }
@@ -398,6 +455,13 @@ class ToolManager:
         if not name:
             raise ValueError("Server name cannot be empty.")
 
+        if url:
+            url = _validate_sse_url(url)
+        elif command:
+            command = _validate_stdio_command(command)
+        else:
+            raise ValueError("Either 'command' or 'url' must be provided.")
+
         new_config = MCPServerConfig(
             name=name,
             command=command,
@@ -411,34 +475,24 @@ class ToolManager:
         discovered_tools = self.mcp_client.list_tools_sync(new_config)
         tool_names = [t.name for t in discovered_tools]
 
+        servers, disk_data = self._read_config_from_disk()
+        disk_data.setdefault("mcpServers", {})
+
+        server_entry: dict[str, Any] = {}
+        if url:
+            server_entry["url"] = url
+            if headers:
+                server_entry["headers"] = headers
+        else:
+            server_entry["command"] = command
+            server_entry["args"] = args or []
+            if env:
+                server_entry["env"] = env
+
+        disk_data["mcpServers"][name] = server_entry
         with self._lock:
-            self._load_config()
-            # Update disk config
-            disk_data = {}
-            if self.config_path.exists():
-                try:
-                    disk_data = json.loads(self.config_path.read_text(encoding="utf-8"))
-                except Exception:
-                    disk_data = {}
-            if "mcpServers" not in disk_data:
-                disk_data["mcpServers"] = {}
-
-            server_entry: dict[str, Any] = {}
-            if url:
-                server_entry["url"] = url
-                if headers:
-                    server_entry["headers"] = headers
-            else:
-                server_entry["command"] = command
-                server_entry["args"] = args or []
-                if env:
-                    server_entry["env"] = env
-
-            disk_data["mcpServers"][name] = server_entry
-            self.config_path.parent.mkdir(parents=True, exist_ok=True)
-            self.config_path.write_text(json.dumps(disk_data, indent=2), encoding="utf-8")
-
-            # Update in-memory state
+            _write_config_atomic(self.config_path, disk_data)
+            self._servers = servers
             self._servers[name] = new_config
             for tool in discovered_tools:
                 self._tools[tool.name] = (new_config, tool)
@@ -448,22 +502,18 @@ class ToolManager:
 
     def remove_server(self, name: str) -> bool:
         """Remove an MCP server from configuration and runtime state."""
+        servers, disk_data = self._read_config_from_disk()
         with self._lock:
-            self._load_config()
-            if self.config_path.exists():
-                try:
-                    disk_data = json.loads(self.config_path.read_text(encoding="utf-8"))
-                    if "mcpServers" in disk_data and name in disk_data["mcpServers"]:
-                        del disk_data["mcpServers"][name]
-                        self.config_path.write_text(json.dumps(disk_data, indent=2), encoding="utf-8")
-                except Exception as exc:
-                    logger.error("Failed to update config file on server removal: %s", exc)
+            self._servers = servers
+            if name not in self._servers:
+                return False
 
-            if name in self._servers:
-                del self._servers[name]
-                # Remove tools belonging to this server
-                self._tools = {
-                    t_name: (s, t) for t_name, (s, t) in self._tools.items() if s.name != name
-                }
-                return True
-            return False
+            if "mcpServers" in disk_data and name in disk_data["mcpServers"]:
+                del disk_data["mcpServers"][name]
+                _write_config_atomic(self.config_path, disk_data)
+
+            del self._servers[name]
+            self._tools = {
+                t_name: (s, t) for t_name, (s, t) in self._tools.items() if s.name != name
+            }
+            return True

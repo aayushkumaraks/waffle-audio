@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from pocket_tts import TTSModel
 from .base_tts_service import BaseTTSService
 from .hf_cache import load_local_first
-from .tts_types import AudioBuffer, TTSConfig
+from .tts_types import AudioBuffer, ServiceNotStarted, TTSConfig
 class PocketTTSService(BaseTTSService):
     def __init__(self, config: TTSConfig) -> None:
         super().__init__(config); self._engine: TTSModel | None = None; self._voice_state: object | None = None
@@ -36,7 +36,8 @@ class PocketTTSService(BaseTTSService):
     def _unload_engine(self) -> None:
         self._engine = None; self._voice_state = None
     def _stream_audio(self, text: str) -> tuple[Iterator[AudioBuffer], int]:
-        assert self._engine is not None and self._voice_state is not None
+        if self._engine is None or self._voice_state is None:
+            raise ServiceNotStarted("PocketTTSService engine is not loaded.")
         def stream() -> Iterator[AudioBuffer]:
             for chunk in self._engine.generate_audio_stream(self._voice_state, text):
                 yield chunk.detach().cpu().numpy().reshape(-1).astype(np.float32, copy=False)

@@ -76,6 +76,61 @@ class TestAudioPlayer(unittest.TestCase):
         player.stop()
         self.assertIsNone(player._worker_thread)
 
+    @patch("sounddevice.OutputStream")
+    def test_backpressure_preserves_all_chunks_in_order(self, mock_output_stream: MagicMock) -> None:
+        """Long TTS responses must apply backpressure instead of dropping audio chunks."""
+        import threading
+
+        played_values: list[float] = []
+        done = threading.Event()
+        total_chunks = 10
+
+        def fake_write(stereo_buf) -> None:
+            played_values.append(float(stereo_buf[0, 0]))
+            if len(played_values) >= total_chunks:
+                done.set()
+
+        mock_stream = MagicMock()
+        mock_stream.write.side_effect = fake_write
+        mock_output_stream.return_value = mock_stream
+
+        player = AudioPlayer(max_queue_size=2)
+        player.start()
+        try:
+            for i in range(total_chunks):
+                chunk = np.full(64, float(i), dtype=np.float32)
+                player.on_audio_chunk(chunk, 24000, f"chunk {i}")
+            self.assertTrue(done.wait(timeout=3.0), "Timed out waiting for all chunks to play")
+            self.assertEqual(played_values, [float(i) for i in range(total_chunks)])
+        finally:
+            player.stop()
+
+    def test_interrupt_unblocks_full_queue_enqueue(self) -> None:
+        """Calling interrupt() while on_audio_chunk is blocked on a full queue unblocks promptly."""
+        import threading
+        import time
+
+        player = AudioPlayer(max_queue_size=1)
+        chunk = np.zeros(64, dtype=np.float32)
+        player.on_audio_chunk(chunk, 24000, "first")
+
+        started = threading.Event()
+        unblocked = threading.Event()
+
+        def producer() -> None:
+            started.set()
+            player.on_audio_chunk(chunk, 24000, "second")
+            unblocked.set()
+
+        t = threading.Thread(target=producer, daemon=True)
+        t.start()
+        self.assertTrue(started.wait(timeout=1.0))
+        time.sleep(0.05)  # allow producer to block on full queue
+        # Trigger interrupt while producer is blocked on full queue
+        player.interrupt()
+        self.assertTrue(unblocked.wait(timeout=1.0), "Producer remained blocked after interrupt()")
+        self.assertTrue(player._playback_queue.empty())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -57,7 +57,7 @@ class AcousticEchoCanceller:
         self._mu = self._config.step_size
         self._weights = np.zeros(self._filter_len, dtype=np.float32)
         self._ref_buffer = np.empty(0, dtype=np.float32)
-        self._ref_history = deque(maxlen=self._filter_len * 4)
+        self._ref_history = deque(maxlen=self._filter_len)
         self._lock = threading.Lock()
 
     def feed_reference(self, reference_audio: AudioBuffer, sample_rate: int) -> None:
@@ -89,6 +89,10 @@ class AcousticEchoCanceller:
         )
 
         n_samples = len(mic_16k)
+        cleaned = np.zeros(n_samples, dtype=np.float32)
+        eps = 1e-6
+        h_len = self._filter_len
+
         with self._lock:
             buf_len = len(self._ref_buffer)
             if buf_len < n_samples:
@@ -100,41 +104,31 @@ class AcousticEchoCanceller:
                 ref_slice = self._ref_buffer[:n_samples].copy()
                 self._ref_buffer = self._ref_buffer[n_samples:]
 
-        # Run adaptive NLMS filter
-        cleaned = np.zeros(n_samples, dtype=np.float32)
-        eps = 1e-6
+            # Extend reference history for convolution window
+            history_list = list(self._ref_history)
+            full_ref = np.concatenate(
+                (np.array(history_list, dtype=np.float32), ref_slice)
+            ) if history_list else ref_slice
 
-        # Extend reference history for convolution window
-        history_list = list(self._ref_history)
-        full_ref = np.concatenate(
-            (np.array(history_list, dtype=np.float32), ref_slice)
-        ) if history_list else ref_slice
+            for i in range(n_samples):
+                idx = len(history_list) + i
+                if idx >= h_len:
+                    x_vec = full_ref[idx - h_len : idx][::-1]
+                else:
+                    x_vec = np.zeros(h_len, dtype=np.float32)
+                    avail = full_ref[:idx][::-1]
+                    x_vec[: len(avail)] = avail
 
-        h_len = self._filter_len
-        for i in range(n_samples):
-            idx = len(history_list) + i
-            if idx >= h_len:
-                x_vec = full_ref[idx - h_len : idx][::-1]
-            else:
-                x_vec = np.zeros(h_len, dtype=np.float32)
-                avail = full_ref[:idx][::-1]
-                x_vec[: len(avail)] = avail
+                d_hat = float(np.dot(self._weights, x_vec))
+                err = mic_16k[i] - d_hat
+                cleaned[i] = err
 
-            # Estimated echo
-            d_hat = float(np.dot(self._weights, x_vec))
-            # Error = microphone input - estimated echo
-            err = mic_16k[i] - d_hat
-            cleaned[i] = err
+                norm = float(np.dot(x_vec, x_vec)) + eps
+                self._weights = (
+                    self._config.leakage * self._weights + (self._mu * err / norm) * x_vec
+                )
 
-            # Normalized LMS weight update
-            norm = float(np.dot(x_vec, x_vec)) + eps
-            self._weights = (
-                self._config.leakage * self._weights + (self._mu * err / norm) * x_vec
-            )
-
-        # Update reference history
-        for s in ref_slice:
-            self._ref_history.append(float(s))
+            self._ref_history.extend(ref_slice.tolist())
 
         # Resample back to original sample rate if needed
         return resample_audio(cleaned, self._config.sample_rate, sample_rate)

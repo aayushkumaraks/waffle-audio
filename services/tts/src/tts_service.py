@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-import constants
 from constants import TTS_BACKEND
 from .tts_types import (
     AudioBuffer,
@@ -27,10 +26,6 @@ def _normalize_backend(name: str | None) -> str:
     if val in {"pocket", "pockettts", "pocket_tts"}:
         return "pocket"
     return "pocket" if not val else val
-
-# Determine backend from constants.py, defaulting to pocket
-_ACTIVE_BACKEND = _normalize_backend(getattr(constants, "TTS_BACKEND", TTS_BACKEND))
-
 
 class TTSService:
     """Create the selected engine without changing application call sites.
