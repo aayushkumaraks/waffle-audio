@@ -19,12 +19,14 @@ import tempfile
 import threading
 import time
 import wave
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
 
 # Configure Hugging Face home to match project cache
 from constants import (
+    AUDIO_OUTPUT_DEVICE,
     CLONED_VOICES_DIR,
     POCKET_TTS_CACHE_DIR,
     POCKET_TTS_DEFAULT_LANGUAGE,
@@ -208,23 +210,55 @@ def _record_audio_from_microphone(duration_seconds: float = 10.0, sample_rate: i
 
 
 def _play_wav_file(wav_path: Path) -> None:
-    """Play a 16-bit PCM WAV file through speakers cleanly."""
+    """Play a 16-bit PCM WAV file via OutputStream (stereo float32) to avoid WSLg glitches/hangs."""
+    stream = None
     try:
         import sounddevice as sd
+
         with wave.open(str(wav_path), "rb") as wf:
             if wf.getsampwidth() != 2:
-                raise ValueError(f"Unsupported WAV sample width: {wf.getsampwidth()} bytes (expected 2).")
+                raise ValueError(
+                    f"Unsupported WAV sample width: {wf.getsampwidth()} bytes (expected 2)."
+                )
             sample_rate = wf.getframerate()
             channels = wf.getnchannels()
             frames = wf.readframes(wf.getnframes())
-            data = np.frombuffer(frames, dtype=np.int16)
-            if channels > 1:
-                data = data.reshape(-1, channels)
+            pcm = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+            if channels == 1:
+                stereo = np.column_stack((pcm, pcm)).astype(np.float32, copy=False)
+            elif channels == 2:
+                stereo = pcm.reshape(-1, 2).astype(np.float32, copy=False)
+            else:
+                mono = pcm.reshape(-1, channels).mean(axis=1, dtype=np.float32)
+                stereo = np.column_stack((mono, mono)).astype(np.float32, copy=False)
 
-        sd.play(data, samplerate=sample_rate)
-        sd.wait()
+        # Pad brief trailing silence so PulseAudio/RDPSink flushes the final audio frames cleanly
+        tail = np.zeros((int(sample_rate * 0.15), 2), dtype=np.float32)
+        stereo = np.concatenate((stereo, tail), axis=0)
+
+        stream = sd.OutputStream(
+            samplerate=sample_rate,
+            channels=2,
+            dtype="float32",
+            blocksize=512,
+            device=AUDIO_OUTPUT_DEVICE,
+        )
+        stream.start()
+        write_slice = 2048
+        for start in range(0, len(stereo), write_slice):
+            stream.write(stereo[start : start + write_slice])
     except Exception as exc:
         print(f"{YELLOW}Could not play audio playback: {exc}{RESET}", flush=True)
+    finally:
+        if stream is not None:
+            try:
+                stream.abort()
+            except Exception:
+                pass
+            try:
+                stream.close()
+            except Exception:
+                pass
 
 
 def _sanitize_voice_name(name: str) -> str:
@@ -234,99 +268,296 @@ def _sanitize_voice_name(name: str) -> str:
     return cleaned or "custom_voice"
 
 
+_NORMALIZED_SAMPLE_RATE = 24000
+_TARGET_RMS = 0.1  # ~ -20 dBFS
+_MAX_PEAK = 0.891  # ~ -1 dBFS
+_INTER_CLIP_SILENCE_SECONDS = 0.25
+_MAX_PROMPT_SECONDS = 30.0  # Pocket TTS degrades into noise if audio prompt exceeds ~30s
+
+
+def _read_wav_mono_float32(wav_path: Path) -> tuple[np.ndarray, int]:
+    """Read a WAV file into a 1D mono float32 array in [-1.0, 1.0] and its sample rate."""
+    try:
+        import warnings
+        from scipy.io import wavfile
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", wavfile.WavFileWarning)
+            sample_rate, data = wavfile.read(str(wav_path))
+        arr = np.asarray(data)
+        if arr.dtype == np.uint8:
+            audio = (arr.astype(np.float32) - 128.0) / 128.0
+        elif arr.dtype == np.int16:
+            audio = arr.astype(np.float32) / 32768.0
+        elif arr.dtype == np.int32:
+            audio = arr.astype(np.float32) / 2147483648.0
+        elif np.issubdtype(arr.dtype, np.floating):
+            audio = arr.astype(np.float32, copy=False)
+        else:
+            raise ValueError(f"Unsupported WAV sample dtype {arr.dtype} in '{wav_path}'.")
+    except ImportError:
+        with wave.open(str(wav_path), "rb") as wf:
+            sample_rate = wf.getframerate()
+            channels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            raw = wf.readframes(wf.getnframes())
+            if sampwidth == 1:
+                audio = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+            elif sampwidth == 2:
+                audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+            elif sampwidth == 4:
+                audio = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
+            else:
+                raise ValueError(
+                    f"Unsupported WAV sample width ({sampwidth} bytes) in '{wav_path}'."
+                )
+            if channels > 1:
+                audio = audio.reshape(-1, channels)
+
+    if audio.ndim > 1:
+        audio = audio.mean(axis=1, dtype=np.float32)
+    else:
+        audio = audio.astype(np.float32, copy=False).ravel()
+
+    return audio, int(sample_rate)
+
+
+def _normalize_audio_clip(audio: np.ndarray, sample_rate: int, target_rate: int = _NORMALIZED_SAMPLE_RATE) -> np.ndarray:
+    """Remove DC offset, resample to target_rate, and normalize RMS/peak loudness."""
+    if audio.size == 0:
+        return np.zeros(0, dtype=np.float32)
+
+    # 1. Remove DC offset
+    cleaned = audio.astype(np.float32, copy=True)
+    cleaned -= float(np.mean(cleaned))
+
+    # 2. Resample to target rate
+    if sample_rate != target_rate:
+        from services.audio_processing.src.resampler import resample_audio
+
+        cleaned = resample_audio(cleaned, sample_rate, target_rate)
+
+    # 3. Loudness normalize to target RMS while preventing clipping above _MAX_PEAK
+    rms = float(np.sqrt(np.mean(cleaned * cleaned)))
+    peak = float(np.max(np.abs(cleaned)))
+    if rms > 1e-6 and peak > 1e-6:
+        gain = _TARGET_RMS / rms
+        if peak * gain > _MAX_PEAK:
+            gain = _MAX_PEAK / peak
+        cleaned *= gain
+
+    return np.clip(cleaned, -1.0, 1.0).astype(np.float32, copy=False)
+
+
+def _resolve_audio_inputs(audio_paths: Path | str | Sequence[Path | str]) -> list[Path]:
+    """Expand a path, directory, or sequence of paths into a validated list of audio files."""
+    raw_items: Sequence[Path | str] = (
+        [audio_paths] if isinstance(audio_paths, (Path, str)) else list(audio_paths)
+    )
+    resolved: list[Path] = []
+    for item in raw_items:
+        p = Path(item).expanduser().resolve()
+        if p.is_dir():
+            wavs = sorted(f for f in p.iterdir() if f.is_file() and f.suffix.lower() == ".wav")
+            if not wavs:
+                raise FileNotFoundError(f"No .wav files found in directory: {p}")
+            resolved.extend(wavs)
+        elif p.is_file():
+            resolved.append(p)
+        else:
+            raise FileNotFoundError(f"Source audio file not found: {p}")
+
+    if not resolved:
+        raise ValueError("At least one source audio file must be provided.")
+    return resolved
+
+
+def prepare_normalized_wav(
+    audio_paths: Path | str | Sequence[Path | str],
+    target_rate: int = _NORMALIZED_SAMPLE_RATE,
+    max_duration_seconds: float = _MAX_PROMPT_SECONDS,
+) -> Path:
+    """Load, normalize (mono, DC-removed, resampled, RMS/peak-leveled), and merge WAV file(s).
+
+    Caps total duration to ``max_duration_seconds`` (default 30s) to stay within Pocket TTS's
+    conditioning window. Returns the path to a temporary 16-bit PCM mono WAV file.
+    Caller is responsible for deleting the returned temporary file.
+    """
+    files = _resolve_audio_inputs(audio_paths)
+    non_wavs = [f for f in files if f.suffix.lower() != ".wav"]
+    if non_wavs:
+        raise ValueError(
+            f"Multi-file / WAV normalization requires .wav files; unsupported: {', '.join(f.name for f in non_wavs)}"
+        )
+
+    max_samples = int(target_rate * max_duration_seconds) if max_duration_seconds > 0 else 0
+    normalized_clips: list[np.ndarray] = []
+    silence_gap = np.zeros(int(target_rate * _INTER_CLIP_SILENCE_SECONDS), dtype=np.float32)
+    total_samples = 0
+
+    for idx, wav_file in enumerate(files):
+        if max_samples and total_samples >= max_samples:
+            break
+        raw_audio, sr = _read_wav_mono_float32(wav_file)
+        clip = _normalize_audio_clip(raw_audio, sr, target_rate=target_rate)
+        if clip.size == 0:
+            continue
+        if normalized_clips and idx > 0:
+            if max_samples and total_samples + len(silence_gap) >= max_samples:
+                break
+            normalized_clips.append(silence_gap)
+            total_samples += len(silence_gap)
+        if max_samples and total_samples + len(clip) > max_samples:
+            clip = clip[: max_samples - total_samples]
+        normalized_clips.append(clip)
+        total_samples += len(clip)
+
+    if not normalized_clips:
+        raise ValueError("All provided WAV files were empty.")
+
+    merged = np.concatenate(normalized_clips)
+    peak = float(np.max(np.abs(merged)))
+    if peak > _MAX_PEAK:
+        merged = merged * (_MAX_PEAK / peak)
+    pcm_data = (np.clip(merged, -1.0, 1.0) * 32767.0).astype(np.int16)
+
+    temp_wav = tempfile.NamedTemporaryFile(suffix=".wav", prefix="voice_normalized_", delete=False)
+    out_path = Path(temp_wav.name)
+    temp_wav.close()
+
+    try:
+        with wave.open(str(out_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(target_rate)
+            wf.writeframes(pcm_data.tobytes())
+    except Exception:
+        out_path.unlink(missing_ok=True)
+        raise
+
+    return out_path
+
+
 def clone_voice(
-    audio_path: Path | str,
+    audio_path: Path | str | Sequence[Path | str],
     voice_name: str,
     output_dir: Path | str = CLONED_VOICES_DIR,
     language: str = POCKET_TTS_DEFAULT_LANGUAGE,
     play_sample: bool = True,
 ) -> Path:
-    """Extract voice characteristics from audio and export to .safetensors embedding."""
-    from pocket_tts import TTSModel, export_model_state
-
-    audio_path = Path(audio_path).resolve()
-    if not audio_path.is_file():
-        raise FileNotFoundError(f"Source audio file not found: {audio_path}")
-
+    """Extract voice characteristics from one or more audio files and export to .safetensors embedding."""
     voice_name = _sanitize_voice_name(voice_name)
-    out_dir = Path(output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_safetensors = out_dir / f"{voice_name}.safetensors"
+    source_files = _resolve_audio_inputs(audio_path)
+    temp_normalized_wav: Path | None = None
 
-    print(f"{CYAN}{BOLD}[1/4] Checking model & credentials...{RESET}", flush=True)
-    _check_and_prompt_hf_token()
-
-    print(f"Loading Pocket TTS model weights ({BOLD}{language}{RESET})...", flush=True)
-    try:
-        with _Spinner(f"Initializing Pocket TTS ({language})"):
-            model = TTSModel.load_model(language=language)
-    except Exception as exc:
-        print(f"{RED}Error loading Pocket TTS model: {exc}{RESET}", flush=True)
-        raise
-
-    if not getattr(model, "has_voice_cloning", True):
-        msg = (
-            f"\n{RED}{BOLD}Voice cloning is not enabled in the current Pocket TTS weights.{RESET}\n"
-            "Kyutai requires accepting terms at https://huggingface.co/kyutai/pocket-tts.\n"
-            "Please visit that URL, click 'Agree and access repository', then run:\n"
-            f"  {CYAN}uvx hf auth login{RESET}  (or set {CYAN}HF_TOKEN{RESET})\n"
-            "and run this script again."
-        )
-        print(msg, flush=True)
-        raise RuntimeError("Pocket TTS voice cloning weights not authorized.")
-
-    print(f"{GREEN}✓ Model loaded successfully.{RESET}\n", flush=True)
-
-    # 2. Extract acoustic embeddings
     print(
-        f"{CYAN}{BOLD}[2/4] Cloning voice from '{audio_path.name}'...{RESET}\n"
-        f"      Encoding speech with Mimi & projecting to speaker latent space...",
+        f"\n{CYAN}{BOLD}[1/5] Preparing reference audio for '{voice_name}' "
+        f"({len(source_files)} file{'s' if len(source_files) != 1 else ''})...{RESET}",
         flush=True,
     )
-    start_time = time.perf_counter()
-    with _Spinner("Extracting speaker characteristics"):
-        state = model.get_state_for_audio_prompt(audio_path)
-    extract_time = time.perf_counter() - start_time
-    print(f"{GREEN}✓ Voice embedding extracted successfully in {extract_time:.2f}s.{RESET}\n", flush=True)
 
-    # 3. Export safetensors
-    print(f"{CYAN}{BOLD}[3/4] Exporting voice state to '{out_safetensors.name}'...{RESET}", flush=True)
-    export_model_state(state, out_safetensors)
-    size_mb = out_safetensors.stat().st_size / (1024 * 1024)
-    print(f"{GREEN}✓ Saved cloned voice state: {BOLD}{out_safetensors}{RESET} ({size_mb:.2f} MB).\n", flush=True)
+    if len(source_files) > 1 or source_files[0].suffix.lower() == ".wav":
+        with _Spinner(f"Normalizing {len(source_files)} WAV file(s) to {_NORMALIZED_SAMPLE_RATE}Hz mono"):
+            temp_normalized_wav = prepare_normalized_wav(source_files)
+        effective_audio_path = temp_normalized_wav
+        source_label = (
+            f"{len(source_files)} normalized WAV files"
+            if len(source_files) > 1
+            else f"{source_files[0].name} (normalized)"
+        )
+        print(f"{GREEN}✓ Reference audio normalized ({source_label}).{RESET}\n", flush=True)
+    else:
+        effective_audio_path = source_files[0]
+        source_label = source_files[0].name
+        print(f"{GREEN}✓ Using reference audio: {source_label}.{RESET}\n", flush=True)
 
-    # 4. Generate preview synthesis (only if requested)
-    if play_sample:
-        test_text = f"Hello! This is my newly cloned voice, {voice_name}, speaking for Waffle Audio."
-        preview_wav = out_dir / f"{voice_name}_preview.wav"
-        print(f"{CYAN}{BOLD}[4/4] Synthesizing speech preview...{RESET}", flush=True)
-        print(f"      Text: \"{test_text}\"", flush=True)
+    try:
+        out_dir = Path(output_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_safetensors = out_dir / f"{voice_name}.safetensors"
 
+        print(f"{CYAN}{BOLD}[2/5] Checking model & credentials...{RESET}", flush=True)
+        _check_and_prompt_hf_token()
+
+        print(f"Loading Pocket TTS model weights ({BOLD}{language}{RESET})...", flush=True)
         try:
-            sample_rate = model.sample_rate
-            audio_chunks: list[np.ndarray] = []
-            with _Spinner("Synthesizing preview audio stream"):
-                for chunk in model.generate_audio_stream(state, test_text):
-                    samples = chunk.detach().cpu().numpy().reshape(-1).astype(np.float32)
-                    audio_chunks.append(samples)
+            with _Spinner(f"Importing & initializing Pocket TTS ({language})"):
+                from pocket_tts import TTSModel, export_model_state
 
-            if audio_chunks:
-                full_audio = np.concatenate(audio_chunks)
-                pcm_data = (np.clip(full_audio, -1.0, 1.0) * 32767).astype(np.int16)
-                with wave.open(str(preview_wav), "wb") as wf:
-                    wf.setnchannels(1)
-                    wf.setsampwidth(2)
-                    wf.setframerate(sample_rate)
-                    wf.writeframes(pcm_data.tobytes())
-
-                print(f"{GREEN}✓ Preview synthesized and saved to {preview_wav.name}.{RESET}", flush=True)
-                print(f"{CYAN}▶ Playing preview through speakers...{RESET}", flush=True)
-                _play_wav_file(preview_wav)
-                print(f"{GREEN}✓ Playback complete.{RESET}\n", flush=True)
+                model = TTSModel.load_model(language=language)
         except Exception as exc:
-            print(f"{YELLOW}Warning during preview synthesis: {exc}{RESET}\n", flush=True)
+            print(f"{RED}Error loading Pocket TTS model: {exc}{RESET}", flush=True)
+            raise
 
-    return out_safetensors
+        if not getattr(model, "has_voice_cloning", True):
+            msg = (
+                f"\n{RED}{BOLD}Voice cloning is not enabled in the current Pocket TTS weights.{RESET}\n"
+                "Kyutai requires accepting terms at https://huggingface.co/kyutai/pocket-tts.\n"
+                "Please visit that URL, click 'Agree and access repository', then run:\n"
+                f"  {CYAN}uvx hf auth login{RESET}  (or set {CYAN}HF_TOKEN{RESET})\n"
+                "and run this script again."
+            )
+            print(msg, flush=True)
+            raise RuntimeError("Pocket TTS voice cloning weights not authorized.")
+
+        print(f"{GREEN}✓ Model loaded successfully.{RESET}\n", flush=True)
+
+        # 3. Extract acoustic embeddings
+        print(
+            f"{CYAN}{BOLD}[3/5] Cloning voice from {source_label}...{RESET}\n"
+            f"      Encoding speech with Mimi & projecting to speaker latent space...",
+            flush=True,
+        )
+        start_time = time.perf_counter()
+        with _Spinner("Extracting speaker characteristics"):
+            state = model.get_state_for_audio_prompt(effective_audio_path, truncate=True)
+        extract_time = time.perf_counter() - start_time
+        print(f"{GREEN}✓ Voice embedding extracted successfully in {extract_time:.2f}s.{RESET}\n", flush=True)
+
+        # 4. Export safetensors
+        print(f"{CYAN}{BOLD}[4/5] Exporting voice state to '{out_safetensors.name}'...{RESET}", flush=True)
+        export_model_state(state, out_safetensors)
+        size_mb = out_safetensors.stat().st_size / (1024 * 1024)
+        print(f"{GREEN}✓ Saved cloned voice state: {BOLD}{out_safetensors}{RESET} ({size_mb:.2f} MB).\n", flush=True)
+
+        # 5. Generate preview synthesis (only if requested)
+        if play_sample:
+            test_text = f"Hello! This is my newly cloned voice, {voice_name}, speaking for Waffle Audio."
+            preview_wav = out_dir / f"{voice_name}_preview.wav"
+            print(f"{CYAN}{BOLD}[5/5] Synthesizing speech preview...{RESET}", flush=True)
+            print(f"      Text: \"{test_text}\"", flush=True)
+
+            try:
+                sample_rate = model.sample_rate
+                audio_chunks: list[np.ndarray] = []
+                with _Spinner("Synthesizing preview audio stream"):
+                    for chunk in model.generate_audio_stream(state, test_text):
+                        samples = chunk.detach().cpu().numpy().reshape(-1).astype(np.float32)
+                        audio_chunks.append(samples)
+
+                if audio_chunks:
+                    full_audio = np.concatenate(audio_chunks)
+                    pcm_data = (np.clip(full_audio, -1.0, 1.0) * 32767).astype(np.int16)
+                    with wave.open(str(preview_wav), "wb") as wf:
+                        wf.setnchannels(1)
+                        wf.setsampwidth(2)
+                        wf.setframerate(sample_rate)
+                        wf.writeframes(pcm_data.tobytes())
+
+                    print(f"{GREEN}✓ Preview synthesized and saved to {preview_wav.name}.{RESET}", flush=True)
+                    print(f"{CYAN}▶ Playing preview through speakers...{RESET}", flush=True)
+                    _play_wav_file(preview_wav)
+                    print(f"{GREEN}✓ Playback complete.{RESET}\n", flush=True)
+            except Exception as exc:
+                print(f"{YELLOW}Warning during preview synthesis: {exc}{RESET}\n", flush=True)
+
+        return out_safetensors
+    finally:
+        if temp_normalized_wav is not None and temp_normalized_wav.is_file():
+            try:
+                temp_normalized_wav.unlink()
+            except Exception:
+                pass
 
 
 def interactive_mode() -> None:
@@ -346,21 +577,24 @@ def interactive_mode() -> None:
     # 2. Source selection
     print(f"\n{BOLD}Select audio source:{RESET}", flush=True)
     print("  [1] Record from microphone (recommended 10-20s)", flush=True)
-    print("  [2] Provide an existing audio file (.wav, .mp3, etc.)", flush=True)
+    print("  [2] Provide existing audio file(s) or a folder of .wav files", flush=True)
 
     choice = input(f"\n{BOLD}Choose [1 or 2, default: 1]: {RESET}").strip() or "1"
 
     temp_audio_to_clean: Path | None = None
-    source_audio: Path
+    source_audio: Path | list[Path]
 
     try:
         if choice == "2":
-            path_str = input(f"\n{BOLD}Enter the path to your audio file: {RESET}").strip()
-            path = Path(path_str).expanduser().resolve()
-            if not path.is_file():
-                print(f"{RED}Error: File not found at '{path}'.{RESET}", flush=True)
+            path_str = input(
+                f"\n{BOLD}Enter path(s) to your audio file(s) (comma-separated for multiple .wavs, or a folder): {RESET}"
+            ).strip()
+            raw_parts = [part.strip().strip('"').strip("'") for part in path_str.split(",") if part.strip()]
+            try:
+                source_audio = _resolve_audio_inputs(raw_parts)
+            except (FileNotFoundError, ValueError) as exc:
+                print(f"{RED}Error: {exc}{RESET}", flush=True)
                 sys.exit(1)
-            source_audio = path
         else:
             dur_str = input(f"\n{BOLD}Recording duration in seconds [default: 10]: {RESET}").strip() or "10"
             try:
@@ -403,7 +637,12 @@ def main() -> None:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("--name", type=str, help="Name of the cloned voice")
-    parser.add_argument("--audio", type=str, help="Path to reference audio file (.wav, .mp3, etc.)")
+    parser.add_argument(
+        "--audio",
+        type=str,
+        nargs="+",
+        help="Path(s) to reference audio file(s) (.wav, .mp3) or a directory of .wav files",
+    )
     parser.add_argument("--record", action="store_true", help="Record audio sample directly from microphone")
     parser.add_argument("--duration", type=float, default=10.0, help="Microphone recording duration in seconds")
     parser.add_argument("--output-dir", type=str, default=str(CLONED_VOICES_DIR), help="Directory to save cloned voices")
@@ -434,15 +673,16 @@ def main() -> None:
     temp_audio_to_clean: Path | None = None
 
     if args.record:
-        source_audio = _record_audio_from_microphone(duration_seconds=args.duration)
+        source_audio: Path | list[Path] = _record_audio_from_microphone(duration_seconds=args.duration)
         temp_audio_to_clean = source_audio
     elif args.audio:
-        source_audio = Path(args.audio).expanduser().resolve()
-        if not source_audio.is_file():
-            print(f"{RED}Error: Source audio file '{args.audio}' does not exist.{RESET}", flush=True)
+        try:
+            source_audio = _resolve_audio_inputs(args.audio)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"{RED}Error: {exc}{RESET}", flush=True)
             sys.exit(1)
     else:
-        print(f"{RED}Error: Specify either --audio <path> or --record.{RESET}", flush=True)
+        print(f"{RED}Error: Specify either --audio <path...> or --record.{RESET}", flush=True)
         sys.exit(1)
 
     try:
