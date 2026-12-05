@@ -159,6 +159,11 @@ class EmotionConversationManager(LLMListener):
     def on_generation_started(self) -> None:
         self._chunker.reset()
         self._active_emotion = "neutral"
+        if hasattr(self._tts, "reset_turn"):
+            try:
+                self._tts.reset_turn()
+            except Exception:
+                logger.debug("Error resetting TTS turn state.", exc_info=True)
         if self._on_emotion_change:
             try:
                 self._on_emotion_change("neutral")
@@ -186,9 +191,9 @@ class EmotionConversationManager(LLMListener):
         logger.info("[EMOTION LLM RAW] %r", text)
 
         # Store clean text in public history, and canonical-tagged text in _llm_history
-        # so small models never drift into omitting or inventing non-canonical [emotion] tags.
+        # with adjacent same-emotion segments merged so small models do not reinforce tag spam.
         clean_full_text = strip_emotion_tags(text)
-        segments = split_by_emotion(text.strip(), current_emotion="neutral")
+        segments = self._coalesce_segments(split_by_emotion(text.strip(), current_emotion="neutral"))
         if segments:
             tagged_text = " ".join(f"[{emo}] {seg}" for emo, seg in segments)
         else:
@@ -205,10 +210,27 @@ class EmotionConversationManager(LLMListener):
         self._chunker.reset()
         logger.warning("EmotionConversationManager recovered from LLM failure: %s", error)
 
+    @staticmethod
+    def _coalesce_segments(segments: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        """Merge consecutive (emotion, text) segments that share the same emotion."""
+        merged: list[tuple[str, str]] = []
+        for emotion, seg_text in segments:
+            seg_text = seg_text.strip()
+            if not seg_text:
+                continue
+            if merged and merged[-1][0] == emotion:
+                merged[-1] = (emotion, f"{merged[-1][1]} {seg_text}")
+            else:
+                merged.append((emotion, seg_text))
+        return merged
+
     def _process_chunk(self, chunk: str) -> None:
-        # Split on emotion tags so multi-sentence chunks with mid-chunk emotion switches
-        # preserve every emotion transition in order.
-        for new_emotion, clean_text in split_by_emotion(chunk, current_emotion=self._active_emotion):
+        # Split on emotion tags and merge adjacent same-emotion segments so redundant tags
+        # never fragment speech or trigger unnecessary TTS calls.
+        segments = self._coalesce_segments(
+            split_by_emotion(chunk, current_emotion=self._active_emotion)
+        )
+        for new_emotion, clean_text in segments:
             if new_emotion != self._active_emotion:
                 self._active_emotion = new_emotion
                 if self._on_emotion_change:

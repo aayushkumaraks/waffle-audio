@@ -257,6 +257,9 @@ def resolve_voice_spec(
 
 AVAILABLE_EMOTIONS: tuple[str, ...] = ("neutral", "happy", "sad", "whisper")
 AVAILABLE_GENDERS: tuple[str, ...] = ("female", "male")
+EMOTION_TRANSITION_FILLERS_ENABLED: bool = _bool_from_env(
+    "VOICECHAT_EMOTION_TRANSITION_FILLERS", True
+)
 
 
 def get_emotion_voice_path(

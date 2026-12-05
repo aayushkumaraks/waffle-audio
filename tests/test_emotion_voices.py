@@ -268,7 +268,12 @@ class TestEmotionTTSService(unittest.TestCase):
             mock_engine.generate_audio_stream.side_effect = fake_stream
             mock_load_first.return_value = mock_engine
 
-            service = EmotionTTSService(gender="female", models_dir=p, offload_idle_seconds=0)
+            service = EmotionTTSService(
+                gender="female",
+                models_dir=p,
+                offload_idle_seconds=0,
+                enable_transition_fillers=False,
+            )
             try:
                 service.start()
                 service.offload_emotion("sad")
@@ -300,6 +305,128 @@ class TestEmotionTTSService(unittest.TestCase):
             with self.assertRaises(TTSServiceError):
                 service.start()
             self.assertFalse(service.is_started)
+
+    @patch("services.tts.src.emotion_tts_service.load_local_first")
+    def test_emotion_transition_filler_synthesizes_caches_and_resets_per_turn(self, mock_load_first) -> None:
+        """Mid-reply emotion switches emit a cached vocal transition filler with text=''; same-emotion & new turns do not."""
+        import numpy as np
+
+        class FakeChunk:
+            def __init__(self, val: float = 0.25) -> None:
+                self._val = val
+
+            def detach(self): return self
+            def cpu(self): return self
+            def numpy(self): return np.full(1200, self._val, dtype=np.float32)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            p = Path(tmp_dir)
+            for emo in ("neutral", "happy", "sad", "whisper"):
+                (p / f"{emo}_female.safetensors").write_text("fake")
+
+            synth_calls: list[tuple[str, str]] = []
+            dispatched: list[tuple[str, str, int]] = []
+
+            mock_engine = MagicMock()
+            mock_engine.get_state_for_audio_prompt.side_effect = lambda path: {"path": Path(path).stem}
+            mock_engine.sample_rate = 24000
+
+            def fake_stream(state, text):
+                synth_calls.append((state["path"], text))
+                yield FakeChunk()
+
+            mock_engine.generate_audio_stream.side_effect = fake_stream
+            mock_load_first.return_value = mock_engine
+
+            listener = MagicMock()
+            listener.on_audio_chunk.side_effect = lambda audio, sr, text="", emotion="": dispatched.append(
+                (emotion, text, len(audio))
+            )
+
+            service = EmotionTTSService(
+                gender="female",
+                models_dir=p,
+                offload_idle_seconds=0,
+                enable_transition_fillers=True,
+            )
+            service.add_listener(listener)
+            try:
+                service.start()
+                # 1. Same-emotion consecutive sentences -> NO transition filler
+                service.speak("First sad line.", emotion="sad")
+                service.speak("Second sad line.", emotion="sad")
+                # 2. Switch sad -> happy -> synthesizes & emits filler with text=""
+                service.speak("Good news arrived!", emotion="happy")
+
+                deadline = time.time() + 3.0
+                while service.is_busy and time.time() < deadline:
+                    time.sleep(0.02)
+
+                # Filler chunk should appear right before "Good news arrived!" with empty text
+                filler_events = [(e, t) for e, t, _ in dispatched if t == ""]
+                self.assertEqual(len(filler_events), 1)
+                self.assertEqual(filler_events[0], ("happy", ""))
+                # Ensure filler was synthesized using happy_female voice state
+                happy_synth_texts = [txt for path, txt in synth_calls if path == "happy_female"]
+                self.assertEqual(len(happy_synth_texts), 2)  # cue + "Good news arrived!"
+                self.assertEqual(happy_synth_texts[1], "Good news arrived!")
+
+                # 3. Reset turn -> switching from happy to sad on a new turn must NOT emit a filler
+                dispatched.clear()
+                service.reset_turn()
+                service.speak("Starting a brand new sad turn.", emotion="sad")
+                deadline = time.time() + 3.0
+                while service.is_busy and time.time() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual([t for _, t, _ in dispatched], ["Starting a brand new sad turn."])
+            finally:
+                service.stop()
+
+    def test_transition_manager_suppresses_duplicate_opener_and_loads_custom_wav(self) -> None:
+        """Duplicate interjection openers fall back to clean pause; custom .wav overrides synthesis."""
+        import wave
+        import numpy as np
+        from services.tts.src.emotion_transitions import EmotionTransitionManager
+
+        mock_engine = MagicMock()
+        mgr = EmotionTransitionManager(gender="female", enabled=True)
+
+        # Next sentence already starts with "Well," -> must NOT call engine.generate_audio_stream
+        pause_clip = mgr.get_transition_audio(
+            from_emotion="sad",
+            to_emotion="neutral",
+            next_text="Well, let us move on.",
+            engine=mock_engine,
+            voice_state={"state": "neutral"},
+            sample_rate=24000,
+        )
+        self.assertIsNotNone(pause_clip)
+        self.assertGreater(pause_clip.size, 0)
+        self.assertTrue(np.allclose(pause_clip, 0.0))
+        mock_engine.generate_audio_stream.assert_not_called()
+
+        # Custom .wav override in transitions_dir must be loaded without calling engine
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            wav_path = Path(tmp_dir) / "female_sad_to_happy.wav"
+            samples = (np.sin(np.linspace(0, 20 * np.pi, 2400)) * 16000).astype(np.int16)
+            with wave.open(str(wav_path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(24000)
+                wf.writeframes(samples.tobytes())
+
+            wav_mgr = EmotionTransitionManager(gender="female", transitions_dir=tmp_dir, enabled=True)
+            clip = wav_mgr.get_transition_audio(
+                from_emotion="sad",
+                to_emotion="happy",
+                next_text="Everything worked out!",
+                engine=mock_engine,
+                voice_state={"state": "happy"},
+                sample_rate=24000,
+            )
+            self.assertIsNotNone(clip)
+            self.assertGreater(float(np.max(np.abs(clip))), 0.1)
+            mock_engine.generate_audio_stream.assert_not_called()
 
 
 class TestEmotionConversationManager(unittest.TestCase):
@@ -359,11 +486,42 @@ class TestEmotionConversationManager(unittest.TestCase):
         finally:
             manager.stop()
 
+    def test_manager_coalesces_same_emotion_segments_and_resets_tts_turn(self) -> None:
+        mock_stt = MagicMock()
+        mock_llm = MagicMock()
+        mock_tts = MagicMock()
+
+        manager = EmotionConversationManager(stt=mock_stt, llm=mock_llm, tts=mock_tts)
+        manager.start()
+        try:
+            manager.submit_user_text("Tell me a story")
+            manager.on_generation_started()
+            mock_tts.reset_turn.assert_called_once()
+
+            # Mid-chunk redundant/stripped tags with same effective emotion coalesce into one speak call
+            manager.on_generation_updated("[neutral] The room was dark [normal] and nothing moved. ")
+            self.assertEqual(
+                mock_tts.speak.call_args_list,
+                [unittest.mock.call("The room was dark and nothing moved.", emotion="neutral")],
+            )
+
+            manager.on_generation_completed("[neutral] The room was dark. [normal] Nothing moved.")
+            # _llm_history should store a single [neutral] tag, not two
+            self.assertEqual(
+                manager._llm_history[-1].content,
+                "[neutral] The room was dark. Nothing moved.",
+            )
+        finally:
+            manager.stop()
+
 
 class TestLLMProviderEmotionPrompt(unittest.TestCase):
     def test_emotion_prompt_in_config(self) -> None:
         config = LLMProviderConfig(system_prompt=LLMProvider.EMOTION_SYSTEM_PROMPT)
         self.assertEqual(config.system_prompt, LLMProvider.EMOTION_SYSTEM_PROMPT)
+        # Ensure prompt defaults to a single emotion per reply rather than forcing switches
+        self.assertIn("Stay in that ONE emotion", LLMProvider.EMOTION_SYSTEM_PROMPT)
+        self.assertNotIn("Do NOT limit yourself to a single emotion", LLMProvider.EMOTION_SYSTEM_PROMPT)
 
         provider = LLMProvider(config)
         req = provider._build_request([])

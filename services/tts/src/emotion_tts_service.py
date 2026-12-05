@@ -15,11 +15,13 @@ from constants import (
     AVAILABLE_EMOTIONS,
     AVAILABLE_GENDERS,
     CLONED_VOICES_DIR,
+    EMOTION_TRANSITION_FILLERS_ENABLED,
     POCKET_TTS_CACHE_DIR,
     POCKET_TTS_DEFAULT_LANGUAGE,
     TTS_QUANTIZE,
     get_emotion_voice_path,
 )
+from services.tts.src.emotion_transitions import EmotionTransitionManager, apply_fade
 from services.tts.src.tts_types import (
     AudioBuffer,
     ServiceAlreadyStarted,
@@ -139,6 +141,8 @@ class EmotionTTSService:
         offload_idle_seconds: float = 120.0,
         models_dir: Path | str | None = None,
         queue_size: int = 16,
+        enable_transition_fillers: bool = EMOTION_TRANSITION_FILLERS_ENABLED,
+        transitions_dir: Path | str | None = None,
     ) -> None:
         gender_clean = gender.strip().lower()
         if gender_clean not in AVAILABLE_GENDERS:
@@ -161,6 +165,19 @@ class EmotionTTSService:
         self._pending = 0
         self._pending_lock = threading.Lock()
         self._epoch = 0
+
+        # Track last spoken emotion within a turn to insert smooth transition fillers
+        self._last_spoken_emotion: str | None = None
+        self._last_spoken_at: float = 0.0
+        self._transition_turn_gap_seconds: float = 4.0
+        resolved_transitions_dir = (
+            Path(transitions_dir) if transitions_dir is not None else self.models_dir / "transitions"
+        )
+        self._transitions = EmotionTransitionManager(
+            gender=self.gender,
+            transitions_dir=resolved_transitions_dir,
+            enabled=enable_transition_fillers,
+        )
 
         self._watchdog_thread: threading.Thread | None = None
         self._watchdog_stop = threading.Event()
@@ -294,8 +311,16 @@ class EmotionTTSService:
 
         with self._pending_lock:
             self._pending = 0
+        self._last_spoken_emotion = None
+        self._last_spoken_at = 0.0
+        self._transitions.clear_cache()
 
         logger.info("EmotionTTSService stopped.")
+
+    def reset_turn(self) -> None:
+        """Reset per-turn emotion transition tracking when a new assistant reply begins."""
+        self._last_spoken_emotion = None
+        self._last_spoken_at = 0.0
 
     def speak(self, text: str, emotion: str = "neutral") -> None:
         """Speak text with the requested emotion voice model in strict FIFO order."""
@@ -318,6 +343,8 @@ class EmotionTTSService:
     def interrupt(self) -> None:
         """Purge pending text and stop any in-flight synthesis for instant barge-in."""
         self._epoch += 1
+        self._last_spoken_emotion = None
+        self._last_spoken_at = 0.0
         stop_seen = False
         while True:
             try:
@@ -362,15 +389,43 @@ class EmotionTTSService:
                     if self._epoch != epoch:
                         continue
                     self._dispatch_synthesis_started(emotion)
+
+                    # Insert a cached vocal transition filler when switching emotions mid-reply
+                    now_mono = time.monotonic()
+                    switched_emotion = (
+                        self._last_spoken_emotion is not None
+                        and self._last_spoken_emotion != emotion
+                        and (now_mono - self._last_spoken_at) <= self._transition_turn_gap_seconds
+                    )
+                    if switched_emotion:
+                        filler_audio = self._transitions.get_transition_audio(
+                            from_emotion=self._last_spoken_emotion,
+                            to_emotion=emotion,
+                            next_text=text,
+                            engine=engine,
+                            voice_state=state,
+                            sample_rate=engine.sample_rate,
+                        )
+                        if filler_audio is not None and filler_audio.size > 0 and self._epoch == epoch:
+                            self._dispatch_audio_chunk(
+                                filler_audio, engine.sample_rate, text="", emotion=emotion
+                            )
+
                     first = True
                     for chunk in engine.generate_audio_stream(state, text):
                         if self._epoch != epoch:
                             break
                         audio = chunk.detach().cpu().numpy().reshape(-1).astype(np.float32, copy=False)
+                        if first and switched_emotion:
+                            audio = apply_fade(audio, engine.sample_rate, fade_in_ms=10.0, fade_out_ms=0.0)
                         self._dispatch_audio_chunk(
                             audio, engine.sample_rate, text=text if first else "", emotion=emotion
                         )
                         first = False
+
+                    if self._epoch == epoch and not first:
+                        self._last_spoken_emotion = emotion
+                        self._last_spoken_at = time.monotonic()
             except Exception:
                 logger.exception("Synthesis failed for emotion '%s'", emotion)
             finally:
