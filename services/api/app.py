@@ -174,8 +174,10 @@ class ServiceRuntime:
         llm = LLMService(provider)
 
         tts = TTSService(TTSConfig())
+        provider.set_tts(tts)
 
         player = AudioPlayer()
+        player.set_upstream_busy(lambda: getattr(tts, "is_busy", False))
         tts.add_listener(player)
 
         conversation = ConversationManager(stt=stt, llm=llm, tts=tts)
@@ -408,6 +410,7 @@ async def webrtc_offer(offer: WebRTCOfferRequest) -> dict[str, str]:
             runtime.stt,
             runtime.vad,
             conversation=runtime.conversation,
+            player=runtime.player,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

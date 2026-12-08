@@ -41,6 +41,8 @@ _ICE_GATHERING_TIMEOUT_SECONDS = 10.0
 _DEFAULT_STUN_SERVERS = "stun:stun.l.google.com:19302"
 
 _peer_connections: set[RTCPeerConnection] = set()
+_detached_player_refs: dict[int, tuple[Any, Any]] = {}  # id(pc) -> (tts, player)
+_barge_in_refs: dict[int, tuple[Any, Any]] = {}  # id(pc) -> (vad, barge_in)
 
 
 def _ice_servers() -> list[RTCIceServer]:
@@ -273,6 +275,7 @@ async def create_answer(
     vad: VADService,
     conversation: Any = None,
     aec: Any = None,
+    player: Any = None,
 ) -> dict[str, str]:
     """Accept a browser offer and return an SDP answer with gathered ICE candidates."""
     if len(_peer_connections) >= _MAX_PEER_CONNECTIONS:
@@ -283,6 +286,12 @@ async def create_answer(
     loop = asyncio.get_running_loop()
     pc = RTCPeerConnection(RTCConfiguration(iceServers=_ice_servers()))
     _peer_connections.add(pc)
+
+    # Detach local server speaker playback while a remote WebRTC session is active
+    # so assistant speech only streams to the browser.
+    if player is not None:
+        tts.remove_listener(player)
+        _detached_player_refs[id(pc)] = (tts, player)
 
     if aec is None:
         from services.audio_processing.src import AcousticEchoCanceller
@@ -301,6 +310,7 @@ async def create_answer(
             on_barge_in=tts_track.clear,
         )
         vad.add_listener(barge_in)
+        _barge_in_refs[id(pc)] = (vad, barge_in)
 
     receive_tasks: set[asyncio.Task[None]] = set()
     cleaned_up = False
@@ -312,8 +322,18 @@ async def create_answer(
         cleaned_up = True
 
         tts.remove_listener(tts_track)
-        if barge_in is not None:
+        barge_entry = _barge_in_refs.pop(id(pc), None)
+        if barge_entry is not None:
+            v_svc, bi_ctrl = barge_entry
+            v_svc.remove_listener(bi_ctrl)
+        elif barge_in is not None:
             vad.remove_listener(barge_in)
+
+        player_entry = _detached_player_refs.pop(id(pc), None)
+        if player_entry is not None and not _detached_player_refs:
+            t_svc, p_svc = player_entry
+            t_svc.add_listener(p_svc)
+
         _peer_connections.discard(pc)
 
         for task in list(receive_tasks):
@@ -366,8 +386,18 @@ async def create_answer(
 
 
 async def close_all() -> None:
-    """Close every active peer connection resiliently."""
+    """Close every active peer connection resiliently and restore detached listeners."""
     peers = list(_peer_connections)
     _peer_connections.clear()
     if peers:
         await asyncio.gather(*(pc.close() for pc in peers), return_exceptions=True)
+    for vad_svc, bi_ctrl in list(_barge_in_refs.values()):
+        vad_svc.remove_listener(bi_ctrl)
+    _barge_in_refs.clear()
+    restored_players: set[tuple[int, int]] = set()
+    for tts_svc, player_svc in list(_detached_player_refs.values()):
+        key = (id(tts_svc), id(player_svc))
+        if key not in restored_players:
+            tts_svc.add_listener(player_svc)
+            restored_players.add(key)
+    _detached_player_refs.clear()
