@@ -71,8 +71,9 @@ class UnifiedPipeline:
         # Connect TTS to Player
         self.tts.add_listener(self.player)
 
-        # Connect PhraseManager to active TTS pipeline for on-the-go filler synthesis
+        # Connect PhraseManager to active TTS pipeline and player for cached filler playback
         self.provider.set_tts(self.tts)
+        self.provider.set_audio_player(self.player)
 
 
         # Wire conversation manager

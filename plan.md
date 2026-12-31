@@ -35,7 +35,7 @@
 
 ## 3. Tier 1 — High ROI, Low Risk, Pure Wins
 
-### - [ ] 1.1 Fix Ollama KV-Cache Prefix Busting
+### - [x] 1.1 Fix Ollama KV-Cache Prefix Busting
 - **Files:** `services/llm/src/llm_provider.py` (`_build_persona_prefix`, `_build_default_system_prompt`, `_build_tool_system_prompt`, `_build_followup_system_prompt`, `generate`, `_build_request`)
 - **Problem:** `_build_persona_prefix()` embeds `Current date and time: ... %I:%M %p` at the start of the system prompt, invalidating Ollama's KV-cache prefix every 60 seconds. Switching among three distinct system prompts breaks prefix sharing further.
 - **Design:**
@@ -48,7 +48,7 @@
   - Live time/date context is still included in the request payload without mutating the static prefix.
 - **Expected gain:** `~200–400 ms` faster TTFT after minute boundaries and mode switches + reduced prefill load.
 
-### - [ ] 1.2 Cache Static Filler Phrases (PCM Cache)
+### - [x] 1.2 Cache Static Filler Phrases (PCM Cache)
 - **Files:** `services/tools/src/phrases.py`, `services/audio/src/audio_player.py`, `services/pipeline.py`
 - **Problem:** ~45 static bridge phrases in `FILLER_PHRASES` are re-synthesized via `tts.speak()` on every tool call (`~0.50 s`), holding `BaseTTSService._engine_lock` and risking contention with follow-up TTS chunks.
 - **Design:**
@@ -61,7 +61,7 @@
   - Barge-in cleanly interrupts and discards queued cached filler audio.
 - **Expected gain:** `~450–500 ms` faster filler onset + zero TTS lock contention.
 
-### - [ ] 1.3 Shrink the 80-Char Pre-Tool Buffer Stall
+### - [x] 1.3 Shrink the 80-Char Pre-Tool Buffer Stall
 - **Files:** `services/llm/src/llm_provider.py` (`_stream_or_collect_tools`)
 - **Problem:** `buffer_threshold = 80 if has_tools_config else 0` stalls ~15–20 words before starting TTS on any turn matching the broad `TOOL_RELATED_INTENT_PATTERN` regex (`check`, `find`, `time`, `what is`).
 - **Design:**
@@ -73,7 +73,7 @@
   - `"Let me check..."` style tool promises remain suppressed when tools are attached.
 - **Expected gain:** `~300–600 ms` faster TTFA on false-positive tool-intent turns.
 
-### - [ ] 1.4 Pre-TTS Text Sanitizer
+### - [x] 1.4 Pre-TTS Text Sanitizer
 - **Files:** `services/conversation/src/manager.py` (helper invoked in `_speak()`, optionally defined in `services/conversation/src/sentence_gate.py`)
 - **Problem:** Small local models occasionally emit markdown, stage directions, emojis, or raw URLs despite `_VOICE_RULES`.
 - **Design:**

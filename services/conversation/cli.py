@@ -195,6 +195,7 @@ def main() -> None:
             player.add_playback_monitor(aec.feed_reference)
             tts.add_listener(player)
             provider.set_tts(tts)
+            provider.set_audio_player(player)
             console.log("[green]✓[/green] Audio Player & Filler Phrases initialized")
 
             status.update("[bold cyan]Wiring Conversation Pipeline & Barge-In Controller...[/bold cyan]")

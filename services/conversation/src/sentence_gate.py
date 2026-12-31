@@ -51,6 +51,53 @@ _DANGLING_WORDS = frozenset({
 
 _TERMINAL_PUNCT = frozenset(".!?")
 
+_FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(https?://[^)\s]+\)")
+_RAW_URL_RE = re.compile(r"(?:https?://\S+|www\.\S+)", re.IGNORECASE)
+_MD_BOLD_RE = re.compile(r"\*\*(.*?)\*\*|__(.*?)__")
+_INLINE_CODE_RE = re.compile(r"`([^`]+)`")
+_BRACKET_ACTION_RE = re.compile(r"\[[^\[\]]{1,40}\]")
+_SINGLE_ASTERISK_RE = re.compile(r"\*([^*]+)\*")
+_STAGE_ACTION_WORDS = frozenset({
+    "laughs", "laughing", "laugh",
+    "smiles", "smiling", "smile",
+    "sighs", "sighing", "sigh",
+    "chuckles", "chuckling", "chuckle",
+    "giggles", "giggling", "giggle",
+    "nods", "nodding", "winks", "grins", "grinning",
+    "shrugs", "pauses", "pause", "whispers", "whispering",
+    "clears throat", "coughs", "coughing", "applause",
+    "music", "gasps", "gasping", "snickers", "yawns", "cheering",
+})
+_MD_HEADING_RE = re.compile(r"(?m)^\s*#{1,6}\s+")
+_MD_BULLET_RE = re.compile(r"(?m)^\s*[-*\u2022]\s+")
+_EMOJI_RE = re.compile(
+    r"[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0E-\uFE0F\u200D]+"
+)
+
+
+def sanitize_for_tts(text: str) -> str:
+    """Strip markdown, stage directions, emojis, and raw URLs before TTS synthesis."""
+    if not text:
+        return ""
+    cleaned = _FENCED_CODE_RE.sub(" ", text)
+    cleaned = _MD_LINK_RE.sub(r"\1", cleaned)
+    cleaned = _RAW_URL_RE.sub(" ", cleaned)
+    cleaned = _MD_BOLD_RE.sub(lambda m: m.group(1) if m.group(1) is not None else m.group(2), cleaned)
+    cleaned = _INLINE_CODE_RE.sub(r"\1", cleaned)
+    cleaned = _BRACKET_ACTION_RE.sub(" ", cleaned)
+    cleaned = _SINGLE_ASTERISK_RE.sub(
+        lambda m: " " if m.group(1).strip().lower() in _STAGE_ACTION_WORDS else m.group(1),
+        cleaned,
+    )
+    cleaned = _MD_HEADING_RE.sub("", cleaned)
+    cleaned = _MD_BULLET_RE.sub("", cleaned)
+    cleaned = cleaned.replace("#", "").replace("*", "").replace("`", "")
+    cleaned = _EMOJI_RE.sub("", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = re.sub(r"\s+([.,!?;:])", r"\1", cleaned)
+    return cleaned
+
 
 def _completeness_score(text: str) -> float:
     """

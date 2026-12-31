@@ -222,5 +222,38 @@ class TestSharedMemoryBuffer(unittest.TestCase):
             buf.close()
 
 
+class TestPreTTSTextSanitizer(unittest.TestCase):
+    def test_sanitize_strips_markdown_links_code_urls_emojis_and_stage_directions(self) -> None:
+        from services.conversation.src.sentence_gate import sanitize_for_tts
+
+        self.assertEqual(sanitize_for_tts("**Hello** world!"), "Hello world!")
+        self.assertEqual(
+            sanitize_for_tts("*laughs* That is *really* cool [sighs]!"),
+            "That is really cool!",
+        )
+        self.assertEqual(
+            sanitize_for_tts("Check [OpenAI](https://openai.com) and https://example.com/foo `code` 🚀"),
+            "Check OpenAI and code",
+        )
+        self.assertEqual(sanitize_for_tts("### Heading\n- First item"), "Heading First item")
+        self.assertEqual(
+            sanitize_for_tts("What's the weather in New Delhi, right now?"),
+            "What's the weather in New Delhi, right now?",
+        )
+
+    def test_conversation_manager_speak_sanitizes_and_skips_empty(self) -> None:
+        mock_stt = MagicMock()
+        mock_llm = MagicMock()
+        mock_tts = MagicMock()
+        manager = ConversationManager(stt=mock_stt, llm=mock_llm, tts=mock_tts)
+
+        manager._speak("**Great** news! 🎉")
+        mock_tts.speak.assert_called_once_with("Great news!")
+
+        mock_tts.speak.reset_mock()
+        manager._speak("*laughs* [sighs] 🚀 https://example.com")
+        mock_tts.speak.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

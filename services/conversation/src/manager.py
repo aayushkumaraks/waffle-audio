@@ -19,7 +19,7 @@ from services.stt.src import STTListener, STTService
 from services.llm.src import LLMListener, LLMService
 from services.tts.src import TTSService
 from .compactor import ContextCompactor
-from .sentence_gate import ClauseChunker, SentenceGate
+from .sentence_gate import ClauseChunker, SentenceGate, sanitize_for_tts
 
 logger = logging.getLogger(__name__)
 
@@ -348,8 +348,11 @@ class ConversationManager(LLMListener):
             self._speak(chunk)
 
     def _speak(self, text: str) -> None:
+        cleaned = sanitize_for_tts(text)
+        if not cleaned:
+            return
         try:
-            self._tts.speak(text)
+            self._tts.speak(cleaned)
         except Exception:
             logger.exception("Could not queue speech.")
 

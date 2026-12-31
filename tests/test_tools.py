@@ -674,6 +674,106 @@ class TestPhraseManager(unittest.TestCase):
         self.assertEqual(provider.phrase_manager._tts, mock_tts)
 
 
+class TestPhraseManagerPCMCache(unittest.TestCase):
+    def _make_fake_tts(self, backend: str = "pocket", voice: str = "anna", speed: float = 1.0):
+        import numpy as np
+        from services.tts.src.tts_types import TTSConfig
+
+        class FakeTTS:
+            def __init__(self) -> None:
+                self._config = TTSConfig(backend=backend, voice=voice, speed=speed)
+                self._started = True
+                self.synth_calls: list[str] = []
+                self.speak_calls: list[str] = []
+
+            def synthesize_direct(self, text: str):
+                self.synth_calls.append(text)
+                return np.ones(240, dtype=np.float32), 24000
+
+            def speak(self, text: str) -> None:
+                self.speak_calls.append(text)
+
+        return FakeTTS()
+
+    def test_play_filler_caches_pcm_and_bypasses_tts_speak_on_hit(self) -> None:
+        fake_tts = self._make_fake_tts()
+        mock_player = MagicMock()
+        manager = PhraseManager(tts=fake_tts, audio_player=mock_player)
+
+        fixed_phrase = {
+            "id": "search_1",
+            "text": "let me check.",
+            "emotion": "curious",
+            "category": "search",
+        }
+        with patch.object(manager, "select_phrase", return_value=fixed_phrase):
+            manager.play_filler("duckduckgo_search")
+            manager.play_filler("duckduckgo_search")
+
+        self.assertEqual(len(fake_tts.synth_calls), 1)
+        self.assertEqual(mock_player.play_pcm.call_count, 2)
+        self.assertEqual(fake_tts.speak_calls, [])
+
+    def test_pcm_cache_isolates_keys_by_backend_voice_speed(self) -> None:
+        mock_player = MagicMock()
+        manager = PhraseManager(audio_player=mock_player)
+
+        tts_a = self._make_fake_tts(backend="pocket", voice="anna", speed=1.0)
+        tts_voice = self._make_fake_tts(backend="pocket", voice="sarah", speed=1.0)
+        tts_backend = self._make_fake_tts(backend="kokoro", voice="anna", speed=1.0)
+        tts_speed = self._make_fake_tts(backend="pocket", voice="anna", speed=1.2)
+
+        fixed_phrase = {
+            "id": "search_1",
+            "text": "let me check.",
+            "emotion": "curious",
+            "category": "search",
+        }
+        with patch.object(manager, "select_phrase", return_value=fixed_phrase):
+            for tts in (tts_a, tts_voice, tts_backend, tts_speed):
+                manager.set_tts(tts)
+                manager.play_filler("duckduckgo_search")
+
+        self.assertEqual(manager.cache_size, 4)
+        for tts in (tts_a, tts_voice, tts_backend, tts_speed):
+            self.assertEqual(len(tts.synth_calls), 1)
+
+    def test_prewarm_cache_populates_without_playing(self) -> None:
+        fake_tts = self._make_fake_tts()
+        mock_player = MagicMock()
+        manager = PhraseManager(tts=fake_tts, audio_player=mock_player)
+
+        count = manager.prewarm_cache(categories=["search"], phrases_per_category=1)
+        self.assertEqual(count, 1)
+        self.assertEqual(manager.cache_size, 1)
+        mock_player.play_pcm.assert_not_called()
+
+        from services.tools.src.phrases import FILLER_PHRASES
+        first_search = {**FILLER_PHRASES["search"][0], "category": "search"}
+        with patch.object(manager, "select_phrase", return_value=first_search):
+            manager.play_filler("duckduckgo_search")
+
+        self.assertEqual(len(fake_tts.synth_calls), 1)
+        self.assertEqual(mock_player.play_pcm.call_count, 1)
+
+    def test_play_filler_falls_back_to_tts_speak_when_synthesize_direct_fails(self) -> None:
+        fake_tts = self._make_fake_tts()
+        fake_tts.synthesize_direct = MagicMock(side_effect=RuntimeError("boom"))
+        mock_player = MagicMock()
+        manager = PhraseManager(tts=fake_tts, audio_player=mock_player)
+
+        chosen = manager.play_filler("duckduckgo_search")
+        self.assertIsNotNone(chosen)
+        mock_player.play_pcm.assert_not_called()
+        self.assertEqual(fake_tts.speak_calls, [chosen["text"]])
+
+    def test_provider_set_audio_player_wires_phrase_manager(self) -> None:
+        provider = LLMProvider(LLMProviderConfig())
+        mock_player = MagicMock()
+        provider.set_audio_player(mock_player)
+        self.assertIs(provider.phrase_manager._audio_player, mock_player)
+
+
 if __name__ == "__main__":
     unittest.main()
 

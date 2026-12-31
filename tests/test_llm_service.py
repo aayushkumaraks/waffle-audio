@@ -119,5 +119,174 @@ class TestLLMService(unittest.TestCase):
         listener.on_generation_completed("final")
 
 
+class TestLLMProviderTier1Optimizations(unittest.TestCase):
+    def test_system_prompt_static_prefix_identical_across_minutes(self) -> None:
+        from datetime import datetime
+        from unittest.mock import patch
+        from services.llm.src.llm_provider import LLMProvider
+
+        with patch("services.llm.src.llm_provider.datetime") as mock_dt:
+            mock_dt.now.return_value = datetime(2026, 12, 31, 10, 1, 0)
+            prompt_m1 = LLMProvider._build_default_system_prompt(
+                assistant_name="Waffle",
+                user_name="Alex",
+                user_location="New Delhi",
+                user_timezone="UTC",
+            )
+            mock_dt.now.return_value = datetime(2026, 12, 31, 10, 2, 0)
+            prompt_m2 = LLMProvider._build_default_system_prompt(
+                assistant_name="Waffle",
+                user_name="Alex",
+                user_location="New Delhi",
+                user_timezone="UTC",
+            )
+
+        self.assertEqual(prompt_m1, prompt_m2)
+        self.assertNotIn("Current date and time:", prompt_m1)
+
+    def test_default_tool_and_followup_prompts_share_static_prefix(self) -> None:
+        from services.llm.src.llm_provider import LLMProvider
+
+        kwargs = {
+            "assistant_name": "Waffle",
+            "user_name": "Alex",
+            "user_location": "New Delhi",
+            "user_timezone": "UTC",
+        }
+        prefix = LLMProvider._build_static_system_prefix(**kwargs)
+        default_prompt = LLMProvider._build_default_system_prompt(**kwargs)
+        tool_prompt = LLMProvider._build_tool_system_prompt(**kwargs)
+        followup_prompt = LLMProvider._build_followup_system_prompt(**kwargs)
+
+        self.assertTrue(default_prompt.startswith(prefix))
+        self.assertTrue(tool_prompt.startswith(prefix))
+        self.assertTrue(followup_prompt.startswith(prefix))
+        self.assertIn("SPEECH RULES", prefix)
+
+    def test_build_request_injects_time_context_only_when_needed(self) -> None:
+        from services.llm.src.llm_provider import LLMProvider, LLMProviderConfig
+
+        provider = LLMProvider(LLMProviderConfig(assistant_name="Waffle", user_timezone="UTC"))
+
+        time_msg = Message(role="user", content="What time is it right now?")
+        req_time = provider._build_request([time_msg])
+        self.assertNotIn("Current date and time:", req_time["messages"][0]["content"])
+        self.assertIn("[Current date and time:", req_time["messages"][-1]["content"])
+        # Must not mutate original Message object
+        self.assertEqual(time_msg.content, "What time is it right now?")
+
+        plain_msg = Message(role="user", content="Tell me a joke")
+        req_plain = provider._build_request([plain_msg])
+        self.assertNotIn("Current date and time:", req_plain["messages"][0]["content"])
+        self.assertEqual(req_plain["messages"][-1]["content"], "Tell me a joke")
+
+    def _make_dummy_callbacks(self):
+        from services.llm.src.llm_provider import LLMCallbacks
+
+        class DummyCallbacks(LLMCallbacks):
+            def __init__(self) -> None:
+                self.started = False
+                self.updates: list[str] = []
+                self.completed = False
+
+            def on_generation_started(self) -> None:
+                self.started = True
+
+            def on_generation_updated(self, text: str) -> None:
+                self.updates.append(text)
+
+            def on_generation_completed(self, text: str) -> None:
+                self.completed = True
+
+        return DummyCallbacks()
+
+    def test_stream_with_tools_starts_before_25_chars_for_normal_reply(self) -> None:
+        import json
+        from unittest.mock import patch
+        from services.llm.src.llm_provider import LLMProvider, LLMProviderConfig
+
+        provider = LLMProvider(LLMProviderConfig(tools_enabled=True), tool_manager=MagicMock())
+        callbacks = self._make_dummy_callbacks()
+
+        reply = "It is sunny today in Paris and warm."
+        chunks = [reply[i:i + 6] for i in range(0, len(reply), 6)]
+        lines = [json.dumps({"message": {"content": c}}) for c in chunks]
+
+        mock_response = MagicMock()
+        mock_response.iter_lines.return_value = lines
+        mock_response.__enter__.return_value = mock_response
+
+        payload = {
+            "messages": [],
+            "tools": [{"type": "function", "function": {"name": "duckduckgo_search"}}],
+        }
+        with patch.object(provider._client, "stream", return_value=mock_response):
+            tool_calls, content = provider._stream_or_collect_tools(payload, callbacks)
+
+        self.assertEqual(tool_calls, [])
+        self.assertEqual(content, reply)
+        self.assertTrue(callbacks.started)
+        self.assertTrue(callbacks.completed)
+        self.assertGreaterEqual(len(callbacks.updates), 1)
+        self.assertLess(len(callbacks.updates[0]), 30)
+
+    def test_stream_with_tools_suppresses_inline_json_and_xml_tool_calls(self) -> None:
+        import json
+        from unittest.mock import patch
+        from services.llm.src.llm_provider import LLMProvider, LLMProviderConfig
+
+        provider = LLMProvider(LLMProviderConfig(tools_enabled=True), tool_manager=MagicMock())
+        payload = {
+            "messages": [],
+            "tools": [{"type": "function", "function": {"name": "duckduckgo_search"}}],
+        }
+
+        for sample in (
+            '<tool_call>{"name": "duckduckgo_search", "arguments": {"query": "news"}}</tool_call>',
+            '{"name": "duckduckgo_search", "arguments": {"query": "news"}}',
+        ):
+            with self.subTest(sample=sample[:20]):
+                callbacks = self._make_dummy_callbacks()
+                chunks = [sample[i:i + 6] for i in range(0, len(sample), 6)]
+                lines = [json.dumps({"message": {"content": c}}) for c in chunks]
+                mock_response = MagicMock()
+                mock_response.iter_lines.return_value = lines
+                mock_response.__enter__.return_value = mock_response
+
+                with patch.object(provider._client, "stream", return_value=mock_response):
+                    tool_calls, _ = provider._stream_or_collect_tools(payload, callbacks)
+
+                self.assertEqual(len(tool_calls), 1)
+                self.assertFalse(callbacks.started)
+                self.assertEqual(callbacks.updates, [])
+
+    def test_stream_with_tools_suppresses_delayed_tool_promise(self) -> None:
+        import json
+        from unittest.mock import patch
+        from services.llm.src.llm_provider import LLMProvider, LLMProviderConfig
+
+        provider = LLMProvider(LLMProviderConfig(tools_enabled=True), tool_manager=MagicMock())
+        callbacks = self._make_dummy_callbacks()
+
+        promise = "Let me quickly search the web for the latest score right now."
+        chunks = [promise[i:i + 6] for i in range(0, len(promise), 6)]
+        lines = [json.dumps({"message": {"content": c}}) for c in chunks]
+
+        mock_response = MagicMock()
+        mock_response.iter_lines.return_value = lines
+        mock_response.__enter__.return_value = mock_response
+
+        payload = {
+            "messages": [],
+            "tools": [{"type": "function", "function": {"name": "duckduckgo_search"}}],
+        }
+        with patch.object(provider._client, "stream", return_value=mock_response):
+            tool_calls, _ = provider._stream_or_collect_tools(payload, callbacks)
+
+        self.assertEqual(tool_calls, [])
+        self.assertFalse(callbacks.started)
+        self.assertEqual(callbacks.updates, [])
+
+
 if __name__ == "__main__":
     unittest.main()
