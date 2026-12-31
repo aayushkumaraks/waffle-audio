@@ -259,6 +259,69 @@ class TestContextCompactor(unittest.TestCase):
         manager._trigger_llm("Can you help me?")
         mock_compactor.abort.assert_called_once()
 
+    def test_should_not_churn_immediately_after_prior_compaction(self) -> None:
+        compactor = ContextCompactor(
+            enabled=True,
+            max_turns=6,
+            char_limit=200,
+            preserve_turns=2,  # preserve_count = 4
+            use_llm=False,
+        )
+        history = [
+            Message(role="system", content="[Prior Context Summary: earlier chat]"),
+            Message(role="user", content="A" * 100),
+            Message(role="assistant", content="B" * 100),
+            Message(role="user", content="C" * 100),
+            Message(role="assistant", content="D" * 100),
+            Message(role="user", content="turn 3"),
+            Message(role="assistant", content="reply 3"),
+        ]
+        # 6 non-system messages < preserve_count (4) + 4 = 8
+        self.assertFalse(compactor.should_compact(history))
+
+        history.extend(
+            [
+                Message(role="user", content="turn 4"),
+                Message(role="assistant", content="reply 4"),
+            ]
+        )
+        # 8 non-system messages >= preserve_count (4) + 4 = 8
+        self.assertTrue(compactor.should_compact(history))
+
+    def test_compact_async_logs_launch_before_completion(self) -> None:
+        import threading
+
+        compactor = ContextCompactor(
+            enabled=True,
+            max_turns=2,
+            char_limit=50,
+            preserve_turns=1,
+            use_llm=False,
+        )
+        history = [
+            Message(role="user", content="first question"),
+            Message(role="assistant", content="first answer"),
+            Message(role="user", content="second question"),
+            Message(role="assistant", content="second answer"),
+        ]
+        events: list[str] = []
+        done = threading.Event()
+
+        def on_compacted(compacted: list[Message], snap_len: int) -> None:
+            events.append("completed")
+            done.set()
+
+        def record_info(msg: str, *args) -> None:
+            if "Launched background context compactor" in msg:
+                events.append("launch")
+
+        with patch("services.conversation.src.compactor.logger.info", side_effect=record_info):
+            launched = compactor.compact_async(history, on_compacted)
+            self.assertTrue(launched)
+            self.assertTrue(done.wait(timeout=2.0))
+
+        self.assertEqual(events[:2], ["launch", "completed"])
+
 
 if __name__ == "__main__":
     unittest.main()

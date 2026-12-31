@@ -6,7 +6,7 @@ import re
 import time
 from typing import Any
 
-from constants import is_benchmark_enabled
+from constants import DUCKDUCKGO_BACKEND, DUCKDUCKGO_TIMEOUT, is_benchmark_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -58,12 +58,48 @@ def is_news_query(query: str) -> bool:
     return bool(re.search(r"\b(news|headline|headlines|breaking|updates?)\b", query, flags=re.I))
 
 
+def _location_present(text: str, location: str) -> bool:
+    """Return True if location (or its primary city token) already appears in text."""
+    norm_text = re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
+    norm_loc = re.sub(r"[^a-z0-9]+", " ", (location or "").lower()).strip()
+    if not norm_loc or norm_loc in norm_text:
+        return True
+    primary = re.sub(r"[^a-z0-9]+", " ", location.split(",")[0].lower()).strip()
+    if len(primary) >= 3 and primary in norm_text:
+        return True
+    return False
+
+
 class DuckDuckGoSearch:
     """Wrapper around DuckDuckGo search (via duckduckgo_search or ddgs) with spoken-friendly text formatting."""
 
-    def __init__(self, max_results: int = 4, timeout: float = 10.0) -> None:
+    def __init__(
+        self,
+        max_results: int = 4,
+        timeout: float = DUCKDUCKGO_TIMEOUT,
+        backend: str = DUCKDUCKGO_BACKEND,
+    ) -> None:
         self.max_results = max_results
         self.timeout = timeout
+        self.backend = backend
+
+    def _run_text_search(self, ddgs: Any, query: str, limit: int) -> list[dict[str, Any]]:
+        """Run text search using configured backend, falling back once to 'auto' if needed."""
+        try:
+            results = list(ddgs.text(query, max_results=limit, backend=self.backend))
+            if results:
+                return results
+        except Exception:
+            if self.backend == "auto":
+                raise
+            logger.debug(
+                "ddgs.text failed for '%s' with backend='%s'; retrying with backend='auto'.",
+                query,
+                self.backend,
+            )
+        if self.backend != "auto":
+            return list(ddgs.text(query, max_results=limit, backend="auto"))
+        return []
 
     def search(self, query: str, max_results: int | None = None) -> str:
         """Perform a web search and format results for LLM consumption.
@@ -109,7 +145,7 @@ class DuckDuckGoSearch:
         # Inject user location into generic weather or local queries if not already present
         from constants import USER_LOCATION
         if USER_LOCATION and re.search(r"^\b(weather|forecast|current weather|news|headlines)\b", cleaned, re.I):
-            if USER_LOCATION.lower() not in cleaned.lower():
+            if not _location_present(cleaned, USER_LOCATION):
                 cleaned = f"{cleaned} in {USER_LOCATION}"
 
         logger.info("[SEARCH] Querying DuckDuckGo: '%s' (cleaned: '%s', is_news: %s, limit: %d)", query, cleaned, is_news, limit)
@@ -133,7 +169,7 @@ class DuckDuckGoSearch:
                 # 2. Try standard text search
                 if not results:
                     try:
-                        results = list(ddgs.text(query, max_results=limit))
+                        results = self._run_text_search(ddgs, query, limit)
                     except Exception as e:
                         last_error = e
                         logger.debug("ddgs.text failed for '%s': %s", query, e)
@@ -141,7 +177,7 @@ class DuckDuckGoSearch:
                 # 3. If no results or error, try cleaned query text search
                 if not results and cleaned and cleaned.lower() != query.lower():
                     try:
-                        results = list(ddgs.text(cleaned, max_results=limit))
+                        results = self._run_text_search(ddgs, cleaned, limit)
                     except Exception as e:
                         last_error = e
                         logger.debug("ddgs.text cleaned failed for '%s': %s", cleaned, e)
@@ -150,7 +186,7 @@ class DuckDuckGoSearch:
                 if not results and is_news and cleaned:
                     news_text_query = f"{cleaned} news" if "news" not in cleaned.lower() else cleaned
                     try:
-                        results = list(ddgs.text(news_text_query, max_results=limit))
+                        results = self._run_text_search(ddgs, news_text_query, limit)
                     except Exception as e:
                         last_error = e
                         logger.debug("ddgs.text news fallback failed for '%s': %s", news_text_query, e)

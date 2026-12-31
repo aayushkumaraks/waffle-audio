@@ -7,6 +7,7 @@ import os
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -118,14 +119,34 @@ class ToolManager:
             logger.info("Tool calling is disabled via configuration.")
             return discovered
 
-        for name, server_cfg in servers.items():
-            try:
-                tools = self.mcp_client.list_tools_sync(server_cfg)
-                for tool in tools:
-                    discovered[tool.name] = (server_cfg, tool)
-                logger.info("Discovered %d tools from MCP server '%s'.", len(tools), name)
-            except Exception as exc:
-                logger.warning("Failed to discover tools from MCP server '%s': %s", name, exc)
+        if len(servers) <= 1:
+            for name, server_cfg in servers.items():
+                try:
+                    tools = self.mcp_client.list_tools_sync(server_cfg)
+                    for tool in tools:
+                        discovered[tool.name] = (server_cfg, tool)
+                    logger.info("Discovered %d tools from MCP server '%s'.", len(tools), name)
+                except Exception as exc:
+                    logger.warning("Failed to discover tools from MCP server '%s': %s", name, exc)
+            return discovered
+
+        ordered_items = list(servers.items())
+        with ThreadPoolExecutor(
+            max_workers=min(len(ordered_items), 4),
+            thread_name_prefix="mcp-discover",
+        ) as executor:
+            futures = [
+                (name, server_cfg, executor.submit(self.mcp_client.list_tools_sync, server_cfg))
+                for name, server_cfg in ordered_items
+            ]
+            for name, server_cfg, future in futures:
+                try:
+                    tools = future.result()
+                    for tool in tools:
+                        discovered[tool.name] = (server_cfg, tool)
+                    logger.info("Discovered %d tools from MCP server '%s'.", len(tools), name)
+                except Exception as exc:
+                    logger.warning("Failed to discover tools from MCP server '%s': %s", name, exc)
         return discovered
 
     def initialize(self, force: bool = False) -> None:

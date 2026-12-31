@@ -32,7 +32,7 @@ import threading
 from collections import deque
 from typing import Callable
 
-from constants import is_benchmark_enabled
+from constants import SENTENCE_GATE_EAGERNESS, is_benchmark_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +50,25 @@ _DANGLING_WORDS = frozenset({
 })
 
 _TERMINAL_PUNCT = frozenset(".!?")
+_CONTINUATION_PUNCT = frozenset(",;:\u2014-")
+_DANGLING_CONTRACTIONS = frozenset({
+    "that's", "it's", "i'm", "i've", "i'd", "i'll",
+    "you're", "you've", "you'd", "you'll",
+    "he's", "she's", "we're", "we've", "we'd", "we'll",
+    "they're", "they've", "they'd", "they'll",
+    "don't", "doesn't", "didn't", "can't", "couldn't",
+    "wouldn't", "shouldn't", "won't", "isn't", "aren't",
+    "wasn't", "weren't", "hasn't", "haven't", "hadn't",
+    "let's", "there's", "here's", "what's", "who's",
+    "where's", "when's", "why's", "how's",
+})
+_SHORT_COMPLETE_REPLIES = frozenset({
+    "yes", "yeah", "yep", "yup", "no", "nope", "nah", "sure",
+    "okay", "ok", "hello", "hi", "hey", "thanks", "thank you",
+    "stop", "cancel", "goodbye", "bye", "please", "exactly",
+    "correct", "right", "agreed", "definitely", "absolutely",
+    "go ahead", "do it", "do that",
+})
 
 _FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(https?://[^)\s]+\)")
@@ -99,18 +118,48 @@ def sanitize_for_tts(text: str) -> str:
     return cleaned
 
 
+def _last_token_normalized(text: str) -> str:
+    words = text.strip().split()
+    if not words:
+        return ""
+    raw = words[-1].replace("\u2019", "'")
+    return re.sub(r"^[^\w']+|[^\w']+$", "", raw).lower()
+
+
+def _is_continuation_fragment(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if stripped[-1] in _CONTINUATION_PUNCT:
+        return True
+    last_tok = _last_token_normalized(stripped)
+    if last_tok in _DANGLING_CONTRACTIONS:
+        return True
+    last_alpha = re.sub(r"[^\w]", "", last_tok).lower()
+    return bool(last_alpha and last_alpha in _DANGLING_WORDS)
+
+
 def _completeness_score(text: str) -> float:
     """
     Return a score in [0.0, 1.0] estimating how complete the sentence is.
 
     Scoring breakdown:
+    - Trailing continuation punctuation (, ; : — -) -> 0.15 (hold for next clause)
+    - Recognized short complete reply ("Yes", "Hello", "Stop") -> 0.80 (fast-fire)
     - 0.50  ends with sentence-ending punctuation  (strong signal)
-    - 0.20  last word is not a dangling/incomplete word
+    - 0.20  last word is not a dangling/incomplete word or contraction
     - 0.30  length bucket  (>=8 words → 0.30, >=4 words → 0.15)
     """
     text = text.strip()
     if not text:
         return 0.0
+
+    if text[-1] in _CONTINUATION_PUNCT:
+        return 0.15
+
+    norm_phrase = re.sub(r"[^\w\s']", "", text.replace("\u2019", "'")).strip().lower()
+    if norm_phrase in _SHORT_COMPLETE_REPLIES:
+        return 0.80
 
     score = 0.0
 
@@ -125,8 +174,9 @@ def _completeness_score(text: str) -> float:
     elif word_count >= 4:
         score += 0.15
 
-    last_word = re.sub(r"[^\w]", "", words[-1]).lower() if words else ""
-    if last_word and last_word not in _DANGLING_WORDS:
+    last_tok = _last_token_normalized(text)
+    last_word = re.sub(r"[^\w]", "", last_tok).lower()
+    if last_word and last_word not in _DANGLING_WORDS and last_tok not in _DANGLING_CONTRACTIONS:
         score += 0.20
 
     return min(score, 1.0)
@@ -155,6 +205,8 @@ class SentenceGate:
     """
 
     _COMPLETE_THRESHOLD = 0.7  # score at/above which quick_fire_timeout is used
+    _EAGERNESS_MULTIPLIERS = {"high": 0.75, "normal": 1.0, "low": 1.35}
+    _VAD_END_DELAYS = {"high": 0.05, "normal": 0.10, "low": 0.20}
 
     def __init__(
         self,
@@ -163,10 +215,15 @@ class SentenceGate:
         gap_timeout: float = 2.0,
         quick_fire_timeout: float = 0.8,
         history_size: int = 8,
+        eagerness: str = SENTENCE_GATE_EAGERNESS,
     ) -> None:
         self._callback = callback
         self._gap_timeout = gap_timeout
         self._quick_fire_timeout = quick_fire_timeout
+        norm_eagerness = (eagerness or "normal").strip().lower()
+        self._eagerness = (
+            norm_eagerness if norm_eagerness in self._EAGERNESS_MULTIPLIERS else "normal"
+        )
 
         # Rolling history of completeness scores at fire-time for adaptation.
         self._history: deque[float] = deque(maxlen=history_size)
@@ -271,13 +328,48 @@ class SentenceGate:
         except Exception:
             logger.exception("SentenceGate callback failed.")
 
+    def notify_speech_ended(self) -> None:
+        """Called when VAD detects end of speech; accelerates complete utterances only."""
+        with self._lock:
+            if not self._buffer:
+                return
+            accumulated = " ".join(self._buffer)
+            if (
+                _is_continuation_fragment(accumulated)
+                or _completeness_score(accumulated) < self._COMPLETE_THRESHOLD
+            ):
+                return
+            delay = min(
+                self._compute_delay(accumulated),
+                self._VAD_END_DELAYS[self._eagerness],
+            )
+            self._timer_gen += 1
+            if self._pending_timer is not None:
+                self._pending_timer.cancel()
+            gen = self._timer_gen
+            timer = threading.Timer(delay, self._fire, args=(gen,))
+            timer.daemon = True
+            timer.start()
+            self._pending_timer = timer
+            logger.debug(
+                "[GATE] VAD speech ended; accelerating complete turn (delay=%.2fs, buffer='%s')",
+                delay,
+                accumulated,
+            )
+
     def _compute_delay(self, accumulated_text: str) -> float:
         """Return the silence timeout to use given the current buffer state."""
+        mult = self._EAGERNESS_MULTIPLIERS[self._eagerness]
+
+        # Trailing continuation punctuation or dangling word/contraction -> extra patience.
+        if _is_continuation_fragment(accumulated_text):
+            return self._gap_timeout * 1.5 * mult
+
         score = _completeness_score(accumulated_text)
 
         # Looks clearly complete → use quick fire path.
         if score >= self._COMPLETE_THRESHOLD:
-            return self._quick_fire_timeout
+            return self._quick_fire_timeout * mult
 
         # Otherwise wait for a real silence gap, scaled by adaptation.
         avg_score = (
@@ -288,7 +380,7 @@ class SentenceGate:
         # adaptive_factor ∈ [1.0, 1.5]
         adaptive_factor = 1.0 + (1.0 - avg_score) * 0.5
 
-        return self._gap_timeout * adaptive_factor
+        return self._gap_timeout * adaptive_factor * mult
 
 
 class ClauseChunker:
@@ -307,8 +399,8 @@ class ClauseChunker:
 
     _CLAUSE_PUNCT_RE = re.compile(r"([,;:\u2014]|\s--\s)[\"')\]]*\s")
     _SENTENCE_END_RE = re.compile(r"[.!?][\"')\]]*\s")
-    _CONJUNCTION_RE = re.compile(
-        r"\s+(and|but|because|however|although|since|so|yet)\s+",
+    _SUBORDINATING_CONJUNCTION_RE = re.compile(
+        r"\s+(because|however|although|since|whereas|while)\s+",
         re.IGNORECASE,
     )
 
@@ -316,18 +408,24 @@ class ClauseChunker:
         self,
         *,
         first_chunk_min_words: int = 3,
+        first_chunk_max_words: int = 12,
         clause_min_words: int = 5,
+        subsequent_clause_min_words: int = 12,
         sentence_min_words: int = 3,
     ) -> None:
         self._first_chunk_min_words = first_chunk_min_words
+        self._first_chunk_max_words = first_chunk_max_words
         self._clause_min_words = clause_min_words
+        self._subsequent_clause_min_words = subsequent_clause_min_words
         self._sentence_min_words = sentence_min_words
         self._cursor = 0
         self._is_first_chunk = True
+        self._chunk_index = 0
 
     def reset(self) -> None:
         self._cursor = 0
         self._is_first_chunk = True
+        self._chunk_index = 0
 
     @property
     def spoken_chars(self) -> int:
@@ -347,6 +445,7 @@ class ClauseChunker:
             if chunk:
                 chunks.append(chunk)
                 self._is_first_chunk = False
+                self._chunk_index += 1
 
         return chunks
 
@@ -355,6 +454,7 @@ class ClauseChunker:
         remainder = text[self._cursor:].strip()
         self._cursor = len(text)
         self._is_first_chunk = True
+        self._chunk_index = 0
         return remainder if remainder else None
 
     def _find_next_boundary(self, subtext: str, is_first: bool) -> int | None:
@@ -362,23 +462,35 @@ class ClauseChunker:
         if not words:
             return None
 
-        # Check sentence terminal boundaries first (iterate all matches so short openers don't stall)
+        # 1. Check sentence terminal boundaries first (iterate all matches so short openers don't stall)
         sent_min_w = self._first_chunk_min_words if is_first else self._sentence_min_words
         for sent_match in self._SENTENCE_END_RE.finditer(subtext):
             if len(subtext[:sent_match.end()].split()) >= sent_min_w:
                 return sent_match.end()
 
-        # Check intermediate clause punctuation: , ; : — --
-        clause_min_w = self._first_chunk_min_words if is_first else self._clause_min_words
+        # 2. Check intermediate clause punctuation: , ; : — --
+        if is_first:
+            clause_min_w = self._first_chunk_min_words
+        elif self._chunk_index >= 2:
+            clause_min_w = max(self._subsequent_clause_min_words, 16)
+        else:
+            clause_min_w = self._subsequent_clause_min_words
         for clause_match in self._CLAUSE_PUNCT_RE.finditer(subtext):
             if len(subtext[:clause_match.end()].split()) >= clause_min_w:
                 return clause_match.end()
 
-        # Check coordinating conjunctions (and, but, because, etc.)
-        if len(words) >= clause_min_w + 2:
-            for conj_match in self._CONJUNCTION_RE.finditer(subtext):
-                if len(subtext[:conj_match.start()].split()) >= clause_min_w:
+        # 3. On the first chunk only, allow splitting before subordinating conjunctions
+        #    (never bare "and"/"but"/"so", which chop compound phrases mid-thought).
+        if is_first and len(words) >= self._clause_min_words + 2:
+            for conj_match in self._SUBORDINATING_CONJUNCTION_RE.finditer(subtext):
+                if len(subtext[:conj_match.start()].split()) >= self._clause_min_words:
                     return conj_match.start()
+
+        # 4. Hard word-cap fallback on unpunctuated first chunk for low TTFA
+        if is_first and self._first_chunk_max_words > 0 and len(words) > self._first_chunk_max_words:
+            matches = list(re.finditer(r"\S+", subtext))
+            if len(matches) >= self._first_chunk_max_words:
+                return matches[self._first_chunk_max_words - 1].end()
 
         return None
 

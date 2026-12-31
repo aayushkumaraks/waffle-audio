@@ -88,6 +88,119 @@ class ConversationUITests(unittest.TestCase):
         self.ui.sync_audio_playback(is_playing=False)
         self.assertEqual(self.ui.status, "READY")
 
+    def test_generation_error_resets_processing_status_to_ready(self):
+        self.ui.on_user_turn("Hello")
+        self.assertEqual(self.ui.status, "PROCESSING")
+        self.assertTrue(self.ui.is_generating)
+
+        self.ui.on_generation_error("ReadTimeout")
+        self.assertEqual(self.ui.status, "READY")
+        self.assertFalse(self.ui.is_generating)
+        self.assertIsNone(self.ui._active_tool)
+
+    def test_overlapping_user_turn_preserves_original_turn_pairing_and_speech_duration(self):
+        import tempfile
+        import time
+        from services.conversation.src.benchmark import BenchmarkTracker
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tracker = BenchmarkTracker(logs_dir=tmp, enabled=True)
+            ui = ConversationUI(benchmark_tracker=tracker, benchmark_enabled=True)
+
+            # Turn 1 spoken and submitted
+            ui.on_transcript_started("First user turn")
+            time.sleep(0.02)
+            ui.on_transcript_completed("First user turn")
+            ui.on_user_turn("First user turn")
+            ui.on_generation_started()
+            ui.on_generation_updated("First reply")
+            ui.on_generation_completed("First reply")
+            ui.on_playback_started()
+            ui.on_playback_text_updated("First reply")
+
+            # Turn 2 spoken BEFORE Turn 1 playback completes
+            ui.on_transcript_started("Second user turn")
+            time.sleep(0.02)
+            ui.on_transcript_completed("Second user turn")
+
+            # Turn 1 playback completes
+            ui.on_playback_completed()
+            self.assertEqual(len(ui.benchmarks), 1)
+            self.assertEqual(ui.benchmarks[0]["user_text"], "First user turn")
+            self.assertEqual(ui.benchmarks[0]["assistant_text"], "First reply")
+
+            # Turn 2 completes
+            ui.on_user_turn("Second user turn")
+            ui.on_generation_started()
+            ui.on_generation_completed("Second reply")
+            ui.on_playback_started()
+            ui.on_playback_text_updated("Second reply")
+            ui.on_playback_completed()
+
+            import json
+            from pathlib import Path
+            entries = [
+                json.loads(line)
+                for line in (Path(tmp) / "benchmarks.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(entries), 2)
+            self.assertEqual(entries[0]["user_text"], "First user turn")
+            self.assertGreater(entries[0]["speech_duration"], 0.0)
+            self.assertEqual(entries[1]["user_text"], "Second user turn")
+            self.assertEqual(entries[1]["assistant_text"], "Second reply")
+            self.assertGreater(entries[1]["speech_duration"], 0.0)
+
+    def test_tool_turn_preserves_filler_onset_metadata_and_no_results_status(self):
+        import json
+        import tempfile
+        import time
+        from pathlib import Path
+        from services.conversation.src.benchmark import BenchmarkTracker
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tracker = BenchmarkTracker(logs_dir=tmp, enabled=True)
+            ui = ConversationUI(benchmark_tracker=tracker, benchmark_enabled=True)
+
+            ui.on_user_turn("Check the weather")
+            time.sleep(0.02)
+            ui.on_tool_started(
+                "duckduckgo_search",
+                {"query": "weather"},
+                phrase="let me check the weather.",
+                filler_category="weather",
+                filler_emotion="curious",
+            )
+            ui.on_playback_started()
+            time.sleep(0.06)
+            ui.on_tool_completed(
+                "duckduckgo_search",
+                "No search results found for query: 'weather'.",
+                duration=0.06,
+                fallback=False,
+                server="built-in",
+            )
+            ui.on_generation_started()
+            ui.on_generation_updated("Sorry, no data.")
+            ui.on_generation_completed("Sorry, no data.")
+            ui.on_playback_started()
+            ui.on_playback_text_updated("Sorry, no data.")
+            ui.on_playback_completed()
+
+            entries = [
+                json.loads(line)
+                for line in (Path(tmp) / "benchmarks.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(entries), 1)
+            entry = entries[0]
+            self.assertEqual(entry["tools"][0]["status"], "NO_RESULTS")
+            self.assertEqual(entry["filler_phrase"], "let me check the weather.")
+            self.assertEqual(entry["filler_category"], "weather")
+            self.assertEqual(entry["filler_emotion"], "curious")
+            self.assertLess(entry["tts_first_dur"], 0.06)
+            self.assertLess(entry["first_token_dur"], 0.06)
+
     def test_render_all_statuses(self):
         for status in ["READY", "LISTENING", "PROCESSING"]:
             self.ui.set_status(status)

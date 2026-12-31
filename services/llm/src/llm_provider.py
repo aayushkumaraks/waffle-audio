@@ -45,7 +45,12 @@ class LLMCallbacks(ABC):
         ...
 
     def on_tool_started(
-        self, tool_name: str, arguments: dict[str, Any], phrase: str | None = None
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        phrase: str | None = None,
+        filler_category: str = "",
+        filler_emotion: str = "",
     ) -> None:
         """Called when a tool execution is initiated."""
         pass
@@ -110,12 +115,21 @@ TOOL_RELATED_INTENT_PATTERN = re.compile(
 )
 
 
+_PAST_META_QUESTION_PATTERN = re.compile(
+    r"^\s*(?:what|which|where|how|why)\s+did\s+you\s+(?:just\s+)?(?:search|look\s*up|check|find|query|call|use|run)\b",
+    re.IGNORECASE,
+)
+
+
 def has_tool_intent(
     text: str | None,
     tool_names: set[str] | Sequence[str] | None = None,
 ) -> bool:
     """Check if the user request is related to a tool (e.g. search, find recent, check the web, weather, etc.)."""
     if not text:
+        return False
+
+    if _PAST_META_QUESTION_PATTERN.search(text):
         return False
 
     if TOOL_RELATED_INTENT_PATTERN.search(text):
@@ -146,7 +160,12 @@ TOOL_PROMISE_PATTERN = re.compile(
 )
 
 _TOOL_SELECT_STOPWORDS = frozenset(
-    {"which", "where", "about", "other", "their", "using", "given", "specific", "return", "returns", "tool", "tools"}
+    {
+        "which", "where", "about", "other", "their", "using", "given", "specific", "return", "returns", "tool", "tools",
+        "from", "with", "that", "this", "have", "will", "your", "into", "more", "some", "them", "they", "what", "when",
+        "only", "also", "then", "than", "each", "very", "just", "like", "make", "does", "used", "uses", "text", "data",
+        "info", "list", "call", "name", "give", "gets", "take",
+    }
 )
 
 _TOOL_STREAM_BUFFER_THRESHOLD = 20
@@ -172,13 +191,17 @@ def is_tool_promise(text: str | None) -> bool:
 
 
 def select_relevant_tools(
-    tools: list[dict[str, Any]], user_text: str | None
+    tools: list[dict[str, Any]],
+    user_text: str | None,
+    context_text: str | None = None,
 ) -> list[dict[str, Any]]:
     """Keep duckduckgo_search plus only tools whose name/description words appear in the user text.
 
     Sending every MCP tool schema bloats the prompt and confuses small models.
     """
-    words = set(re.findall(r"[a-z]{4,}", (user_text or "").lower()))
+    combined = f"{user_text or ''} {context_text or ''}".strip()
+    combined_lower = combined.lower()
+    words = set(re.findall(r"[a-z]{4,}", combined_lower))
     selected: list[dict[str, Any]] = []
     for tool in tools:
         fn = tool.get("function", {})
@@ -186,11 +209,11 @@ def select_relevant_tools(
         if name == "duckduckgo_search":
             selected.append(tool)
             continue
-        keywords = set(re.findall(r"[a-z]{5,}", name.lower().replace("_", " ")))
+        keywords = set(re.findall(r"[a-z]{4,}", name.lower().replace("_", " ")))
         first_sentence = (fn.get("description") or "").lower().split(".")[0]
-        keywords |= set(re.findall(r"[a-z]{5,}", first_sentence))
+        keywords |= set(re.findall(r"[a-z]{4,}", first_sentence))
         keywords -= _TOOL_SELECT_STOPWORDS
-        if keywords & words or name.lower() in (user_text or "").lower():
+        if keywords & words or name.lower() in combined_lower:
             selected.append(tool)
     return selected
 
@@ -277,14 +300,22 @@ class LLMProvider:
                 "/api/chat",
                 json={
                     "model": self._config.model,
-                    "messages": [],
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": self._build_default_system_prompt(**self._get_persona_kwargs()),
+                        },
+                        {"role": "user", "content": "hi"},
+                    ],
+                    "stream": False,
+                    "think": False,
                     "keep_alive": OLLAMA_KEEP_ALIVE,
                     "options": {
                         "num_ctx": OLLAMA_NUM_CTX,
-                        "num_predict": OLLAMA_NUM_PREDICT,
+                        "num_predict": 1,
                     },
                 },
-                timeout=httpx.Timeout(60.0),
+                timeout=httpx.Timeout(90.0),
             )
             logger.info("LLM model warmed up with context length %d.", OLLAMA_NUM_CTX)
         except httpx.HTTPError:
@@ -326,6 +357,9 @@ class LLMProvider:
         """
         last_user_msg = next((m for m in reversed(messages) if m.role == "user"), None)
         if not last_user_msg or not last_user_msg.content:
+            return False
+
+        if _PAST_META_QUESTION_PATTERN.search(last_user_msg.content):
             return False
 
         # 1. Direct regex & installed tool name match on user text
@@ -377,8 +411,17 @@ class LLMProvider:
 
         maybe_requires_tools = self._guess_tool_intent(messages)
         last_user_text = next((m.content for m in reversed(messages) if m.role == "user"), "")
+        context_text = (
+            " ".join(m.content for m in messages[-3:-1] if m.content)
+            if len(last_user_text.split()) <= 6 and len(messages) > 1
+            else None
+        )
         tools = (
-            select_relevant_tools(self._tool_manager.get_ollama_tools(), last_user_text)
+            select_relevant_tools(
+                self._tool_manager.get_ollama_tools(),
+                last_user_text,
+                context_text=context_text,
+            )
             if (self._config.tools_enabled and maybe_requires_tools)
             else []
         )
@@ -597,11 +640,22 @@ class LLMProvider:
             # Play emotional filler sentence from phrases/ (e.g. "Hmm, let me search that for you.")
             filler_info = self._phrase_manager.play_filler(name, args)
             filler_text = filler_info.get("text", "") if filler_info else ""
+            filler_category = filler_info.get("category", "") if filler_info else ""
+            filler_emotion = filler_info.get("emotion", "") if filler_info else ""
 
             try:
-                callbacks.on_tool_started(name, args, filler_text)
+                callbacks.on_tool_started(
+                    name,
+                    args,
+                    filler_text,
+                    filler_category=filler_category,
+                    filler_emotion=filler_emotion,
+                )
             except TypeError:
-                callbacks.on_tool_started(name, args)
+                try:
+                    callbacks.on_tool_started(name, args, filler_text)
+                except TypeError:
+                    callbacks.on_tool_started(name, args)
 
             # ToolManager executes the tool, or falls back to DuckDuckGo search
             t_exec_start = time.perf_counter()
@@ -633,6 +687,9 @@ class LLMProvider:
 
         if self._abort_event.is_set():
             return
+
+        # Cancel any cold filler synthesis that has not finished before follow-up synthesis starts
+        self._phrase_manager.cancel_pending_fillers()
 
         # Prepare follow-up messages including tool context
         sliding_messages = messages[-14:] if len(messages) > 14 else messages
@@ -998,6 +1055,7 @@ class LLMProvider:
             "- Proactively invoke the appropriate tool IMMEDIATELY in this turn instead of answering from pretraining memory or guessing.\n"
             "- For web searches, latest news, weather, or current events, invoke duckduckgo_search.\n"
             "- If an installed MCP tool matches the function, invoke that tool.\n"
+            "- Prefer specialized installed MCP tools (e.g., weather, time) over duckduckgo_search whenever an installed tool directly fits the user's request.\n"
             "- If the user's message does not require live information or external tools, reply directly with conversational speech without invoking any tools.\n"
             "- NEVER emit conversational text saying you are searching, looking up, checking updates, or asking for time (e.g. do NOT say 'I am searching', 'looking that up', 'checking updates', 'please give me a moment', or 'I will be with you in a moment'). You cannot search in the background. If you need information, you MUST execute the tool call right now.\n"
             "- Formulate complete, standalone search queries: if the user refers to previous context or pronouns (e.g., 'search it', 'look that up', 'check for that'), resolve the topic into a complete standalone search query (e.g. query='positive news events New Delhi').\n"

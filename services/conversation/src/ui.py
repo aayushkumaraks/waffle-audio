@@ -82,6 +82,18 @@ class ConversationUI(STTListener, LLMListener, AudioPlaybackListener):
         self._t_playback_start: float | None = None
         self._t_playback_end: float | None = None
 
+        # Explicit active-turn snapshot prevents overlapping STT from shifting metrics
+        self._active_turn_user_text: str = ""
+        self._active_turn_speech_start: float | None = None
+        self._active_turn_speech_end: float | None = None
+        self._active_turn_gate_fired: float | None = None
+        self._active_turn_first_token: float | None = None
+        self._active_turn_llm_done: float | None = None
+        self._active_turn_filler_playback_start: float | None = None
+        self._active_turn_answer_playback_start: float | None = None
+        self._active_turn_has_tools: bool = False
+        self._active_turn_tool_decision_dur: float | None = None
+
         self._latest_benchmark: dict | None = None
         self._benchmarks: deque[dict] = deque(maxlen=200)
 
@@ -181,11 +193,36 @@ class ConversationUI(STTListener, LLMListener, AudioPlaybackListener):
         clean_text = text.strip()
         with self._lock:
             if clean_text:
+                now = time.perf_counter()
+                is_coalesced = (
+                    self._is_generating
+                    and bool(self._history)
+                    and self._history[-1].get("role") == "user"
+                )
                 self._status = "PROCESSING"
                 self._is_generating = True
-                self._benchmark_tracker.clear_turn_tools()
-                self._t_gate_fired = time.perf_counter()
-                self._history.append({"role": "user", "text": clean_text})
+                if is_coalesced:
+                    self._history[-1]["text"] = clean_text
+                    self._active_turn_user_text = clean_text
+                else:
+                    self._benchmark_tracker.clear_turn_tools()
+                    self._history.append({"role": "user", "text": clean_text})
+                    self._active_turn_user_text = clean_text
+                    self._active_turn_speech_start = self._t_speech_start
+                    self._active_turn_speech_end = self._t_speech_end
+                    self._t_speech_start = None
+                    self._t_speech_end = None
+                    self._active_turn_has_tools = False
+                    self._active_turn_tool_decision_dur = None
+                    self._active_turn_filler_playback_start = None
+                    self._active_turn_answer_playback_start = None
+                    self._t_playback_start = None
+                self._t_gate_fired = now
+                self._active_turn_gate_fired = now
+                self._active_turn_first_token = None
+                self._active_turn_llm_done = None
+                self._t_first_token = None
+                self._t_llm_done = None
                 self._pending_user_turn = ""
                 self._user_fragments.clear()
                 self._current_user = ""
@@ -217,7 +254,8 @@ class ConversationUI(STTListener, LLMListener, AudioPlaybackListener):
                 self._t_gate_fired = now
             self._t_first_token = None
             self._t_llm_done = None
-            self._t_playback_start = None
+            self._active_turn_llm_done = None
+            self._active_turn_answer_playback_start = None
             self._t_playback_end = None
 
             # Fallback if on_user_turn was not invoked (e.g. direct LLM test)
@@ -228,6 +266,13 @@ class ConversationUI(STTListener, LLMListener, AudioPlaybackListener):
             )
             if final_user and (not self._history or self._history[-1].get("text") != final_user):
                 self._history.append({"role": "user", "text": final_user})
+            if not self._active_turn_user_text:
+                self._active_turn_user_text = final_user
+                self._active_turn_speech_start = self._t_speech_start
+                self._active_turn_speech_end = self._t_speech_end
+                self._active_turn_gate_fired = self._t_gate_fired
+                self._t_speech_start = None
+                self._t_speech_end = None
             self._pending_user_turn = ""
             self._user_fragments.clear()
             self._current_user = ""
@@ -239,6 +284,8 @@ class ConversationUI(STTListener, LLMListener, AudioPlaybackListener):
             now = time.perf_counter()
             if self._t_first_token is None:
                 self._t_first_token = now
+            if self._active_turn_first_token is None:
+                self._active_turn_first_token = now
             self._status = "PROCESSING"
             self._llm_generated_text = text
 
@@ -248,18 +295,52 @@ class ConversationUI(STTListener, LLMListener, AudioPlaybackListener):
             self._is_generating = False
             self._active_tool = None
             self._t_llm_done = now
+            self._active_turn_llm_done = now
             self._llm_generated_text = text.strip() or self._llm_generated_text.strip()
 
+    def on_generation_error(self, error: str) -> None:
+        with self._lock:
+            self._is_generating = False
+            self._active_tool = None
+            self._active_tools.clear()
+            self._active_phrase = None
+            self._current_assistant = ""
+            self._active_turn_user_text = ""
+            self._active_turn_speech_start = None
+            self._active_turn_speech_end = None
+            self._active_turn_gate_fired = None
+            self._active_turn_first_token = None
+            self._active_turn_llm_done = None
+            self._active_turn_filler_playback_start = None
+            self._active_turn_answer_playback_start = None
+            self._active_turn_has_tools = False
+            self._active_turn_tool_decision_dur = None
+            if self._status == "PROCESSING":
+                self._status = "READY"
+
     def on_tool_started(
-        self, tool_name: str, arguments: dict, phrase: str | None = None
+        self,
+        tool_name: str,
+        arguments: dict,
+        phrase: str | None = None,
+        filler_category: str = "",
+        filler_emotion: str = "",
     ) -> None:
+        now = time.perf_counter()
         with self._lock:
             self._active_tool = tool_name
-            self._active_tools[tool_name] = (dict(arguments or {}), time.perf_counter())
+            self._active_tools[tool_name] = (dict(arguments or {}), now)
             self._active_phrase = phrase
+            self._active_turn_has_tools = True
+            if self._active_turn_tool_decision_dur is None and self._active_turn_gate_fired is not None:
+                self._active_turn_tool_decision_dur = max(0.0, now - self._active_turn_gate_fired)
             self._status = "PROCESSING"
         if phrase:
-            self._benchmark_tracker.record_filler_phrase(phrase)
+            self._benchmark_tracker.record_filler_phrase(
+                phrase,
+                category=filler_category,
+                emotion=filler_emotion,
+            )
 
     def on_tool_completed(
         self,
@@ -278,7 +359,16 @@ class ConversationUI(STTListener, LLMListener, AudioPlaybackListener):
         now = time.perf_counter()
         tool_dur = duration if duration > 0.0 else ((now - t_start) if t_start else 0.0)
         result_lower = result_str.lower()
-        status = "ERROR" if ("error" in result_lower and "no error" not in result_lower) else "SUCCESS"
+        if "error" in result_lower and "no error" not in result_lower:
+            status = "ERROR"
+        elif (
+            not result_str.strip()
+            or "no search results found" in result_lower
+            or "no results found" in result_lower
+        ):
+            status = "NO_RESULTS"
+        else:
+            status = "SUCCESS"
         self._benchmark_tracker.record_tool_execution(
             name=tool_name,
             arguments=args,
@@ -300,6 +390,11 @@ class ConversationUI(STTListener, LLMListener, AudioPlaybackListener):
     def on_playback_started(self) -> None:
         with self._lock:
             now = time.perf_counter()
+            if self._active_turn_has_tools and self._active_turn_first_token is None:
+                if self._active_turn_filler_playback_start is None:
+                    self._active_turn_filler_playback_start = now
+            elif self._active_turn_answer_playback_start is None:
+                self._active_turn_answer_playback_start = now
             if self._t_playback_start is None:
                 self._t_playback_start = now
             self._status = "PROCESSING"
@@ -319,33 +414,68 @@ class ConversationUI(STTListener, LLMListener, AudioPlaybackListener):
             now = time.perf_counter()
             self._t_playback_end = now
             full_text = self._current_assistant.strip() or self._llm_generated_text.strip()
+            t_play_start = (
+                self._active_turn_filler_playback_start
+                or self._active_turn_answer_playback_start
+                or self._t_playback_start
+            )
             if full_text:
                 self._history.append({"role": "assistant", "text": full_text})
 
                 # Snapshot timing data for benchmark recording outside self._lock
-                if self._t_playback_start is not None:
+                if t_play_start is not None:
                     last_user_text = (
-                        self._history[-2]["text"] if len(self._history) >= 2 else "Unknown"
+                        self._active_turn_user_text
+                        or (self._history[-2]["text"] if len(self._history) >= 2 else "Unknown")
                     )
 
-                    t_speech_end = self._t_speech_end or (self._t_gate_fired or now)
-                    t_gate = self._t_gate_fired or t_speech_end
+                    snap_speech_start = (
+                        self._active_turn_speech_start
+                        if self._active_turn_speech_start is not None
+                        else self._t_speech_start
+                    )
+                    snap_speech_end = (
+                        self._active_turn_speech_end
+                        if self._active_turn_speech_end is not None
+                        else self._t_speech_end
+                    )
+                    snap_gate = (
+                        self._active_turn_gate_fired
+                        if self._active_turn_gate_fired is not None
+                        else self._t_gate_fired
+                    )
+
+                    t_speech_end = snap_speech_end or (snap_gate or now)
+                    t_gate = snap_gate or t_speech_end
                     gate_dur = max(0.0, t_gate - t_speech_end)
 
-                    t_first_tok = self._t_first_token or t_gate
-                    first_tok_dur = max(0.0, t_first_tok - t_gate)
+                    t_first_tok = (
+                        self._active_turn_first_token
+                        or self._t_first_token
+                        or t_gate
+                    )
+                    if (
+                        self._active_turn_has_tools
+                        and self._active_turn_tool_decision_dur is not None
+                    ):
+                        first_tok_dur = self._active_turn_tool_decision_dur
+                    else:
+                        first_tok_dur = max(0.0, t_first_tok - t_gate)
 
-                    t_llm_done = self._t_llm_done or (t_first_tok + 1.0)
+                    t_llm_done = (
+                        self._active_turn_llm_done
+                        or self._t_llm_done
+                        or (t_first_tok + 1.0)
+                    )
                     llm_full_dur = max(0.0, t_llm_done - t_gate)
 
-                    t_play_start = self._t_playback_start
                     tts_first_dur = max(0.0, t_play_start - t_gate)
                     e2e_dur = max(0.0, t_play_start - t_speech_end)
                     total_dur = max(0.0, now - t_speech_end)
 
                     speech_dur = (
-                        max(0.0, self._t_speech_end - self._t_speech_start)
-                        if (self._t_speech_end and self._t_speech_start)
+                        max(0.0, snap_speech_end - snap_speech_start)
+                        if (snap_speech_end and snap_speech_start)
                         else 0.0
                     )
 
@@ -363,13 +493,26 @@ class ConversationUI(STTListener, LLMListener, AudioPlaybackListener):
 
             self._current_assistant = ""
             self._llm_generated_text = ""
-            self._t_speech_start = None
-            self._t_speech_end = None
             self._t_playback_start = None
-            self._user_fragments.clear()
-            self._pending_user_turn = ""
-            self._current_user = ""
-            self._status = "READY"
+            self._active_turn_user_text = ""
+            self._active_turn_speech_start = None
+            self._active_turn_speech_end = None
+            self._active_turn_gate_fired = None
+            self._active_turn_first_token = None
+            self._active_turn_llm_done = None
+            self._active_turn_filler_playback_start = None
+            self._active_turn_answer_playback_start = None
+            self._active_turn_has_tools = False
+            self._active_turn_tool_decision_dur = None
+            has_next_user = bool(self._current_user or self._user_fragments)
+            if not has_next_user:
+                self._t_speech_start = None
+                self._t_speech_end = None
+                self._user_fragments.clear()
+                self._pending_user_turn = ""
+                self._current_user = ""
+            if self._status != "LISTENING":
+                self._status = "READY"
 
         # Perform disk benchmark logging outside self._lock so render loop never stalls
         if bm_payload is not None:

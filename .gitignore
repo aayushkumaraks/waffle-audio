@@ -10,3 +10,4 @@ voices/
 .env
 .env.*
 !.env.example
+.cache/

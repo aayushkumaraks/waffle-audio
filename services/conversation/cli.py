@@ -154,6 +154,7 @@ def main() -> None:
                 ASSISTANT_NAME,
                 AUDIO_INPUT_DEVICE,
                 BARGE_IN_ENABLED,
+                FILLER_CACHE_DIR,
                 OLLAMA_MODEL,
                 TRIGGER_MODE,
             )
@@ -196,6 +197,7 @@ def main() -> None:
             tts.add_listener(player)
             provider.set_tts(tts)
             provider.set_audio_player(player)
+            provider.phrase_manager.set_cache_dir(FILLER_CACHE_DIR)
             console.log("[green]✓[/green] Audio Player & Filler Phrases initialized")
 
             status.update("[bold cyan]Wiring Conversation Pipeline & Barge-In Controller...[/bold cyan]")
@@ -232,6 +234,7 @@ def main() -> None:
             )
             barge_in.enabled = BARGE_IN_ENABLED
             vad.add_listener(barge_in)
+            vad.add_listener(manager.vad_listener)
 
             stt.add_listener(ui)
             llm.add_listener(ui)
@@ -249,6 +252,10 @@ def main() -> None:
 
             status.update("[bold cyan]Starting TTS engine (loading models & voices)...[/bold cyan]")
             tts.start()
+            provider.phrase_manager.prewarm_cache_async(
+                categories=("search", "weather", "time", "general"),
+                phrases_per_category=2,
+            )
             console.log("[green]✓[/green] TTS service started")
 
             status.update("[bold cyan]Starting LLM worker thread...[/bold cyan]")

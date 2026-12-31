@@ -131,7 +131,10 @@ MCP_CONFIG_PATH: Path = Path(os.getenv("VOICECHAT_MCP_CONFIG", "mcp_servers.json
 TOOLS_ENABLED: bool = _bool_from_env("VOICECHAT_TOOLS_ENABLED", False)
 DUCKDUCKGO_SEARCH_ENABLED: bool = _bool_from_env("VOICECHAT_DDGS_ENABLED", True)
 DUCKDUCKGO_MAX_RESULTS: int = _int_from_env("VOICECHAT_DDGS_MAX_RESULTS", 4)
+DUCKDUCKGO_BACKEND: str = os.getenv("VOICECHAT_DDGS_BACKEND", "yahoo,startpage,duckduckgo")
+DUCKDUCKGO_TIMEOUT: float = _float_from_env("VOICECHAT_DDGS_TIMEOUT", 5.0)
 FILLER_PHRASES_ENABLED: bool = _bool_from_env("VOICECHAT_FILLER_PHRASES_ENABLED", True)
+FILLER_CACHE_DIR: str = os.getenv("VOICECHAT_FILLER_CACHE_DIR", ".cache/filler_phrases")
 
 # ---------------------------------------------------------------------------
 # Context Compactor (Asynchronous Background Conversation Compaction)
@@ -140,8 +143,8 @@ FILLER_PHRASES_ENABLED: bool = _bool_from_env("VOICECHAT_FILLER_PHRASES_ENABLED"
 CONTEXT_COMPACTOR_ENABLED: bool = _bool_from_env("VOICECHAT_COMPACTOR_ENABLED", True)
 # Trigger compaction when history reaches or exceeds this number of turns (turn = user+assistant pair)
 CONTEXT_COMPACTOR_MAX_TURNS: int = _int_from_env("VOICECHAT_COMPACTOR_MAX_TURNS", 6)
-# Trigger compaction if total characters across history exceeds this limit (~500-700 tokens)
-CONTEXT_COMPACTOR_CHAR_LIMIT: int = _int_from_env("VOICECHAT_COMPACTOR_CHAR_LIMIT", 2500)
+# Trigger compaction if total characters across history exceeds this limit (~1500 tokens)
+CONTEXT_COMPACTOR_CHAR_LIMIT: int = _int_from_env("VOICECHAT_COMPACTOR_CHAR_LIMIT", 6000)
 # Recent turns (pairs) to always preserve verbatim at the end of the history
 CONTEXT_COMPACTOR_PRESERVE_TURNS: int = _int_from_env("VOICECHAT_COMPACTOR_PRESERVE_TURNS", 2)
 # When false (default), uses fast non-blocking heuristic summarizer to prevent Ollama inference contention
@@ -155,6 +158,7 @@ CONTEXT_COMPACTOR_USE_LLM: bool = _bool_from_env("VOICECHAT_COMPACTOR_USE_LLM", 
 
 SENTENCE_GATE_GAP_TIMEOUT: float = _float_from_env("VOICECHAT_GAP_TIMEOUT", 0.5)
 SENTENCE_GATE_QUICK_FIRE_TIMEOUT: float = _float_from_env("VOICECHAT_QUICK_FIRE_TIMEOUT", 0.25)
+SENTENCE_GATE_EAGERNESS: str = os.getenv("VOICECHAT_TURN_EAGERNESS", "normal").strip().lower()
 
 # ---------------------------------------------------------------------------
 # Barge-in / echo cancellation (experimental, opt-in)
@@ -182,6 +186,8 @@ KOKORO_DEFAULT_LANGUAGE: str = "en-us"
 POCKET_TTS_DEFAULT_VOICE: str = "anna"
 POCKET_TTS_DEFAULT_LANGUAGE: str = "english"
 VOICECHAT_TTS_VOICE: str = os.getenv("VOICECHAT_TTS_VOICE", "").strip() or POCKET_TTS_DEFAULT_VOICE
+# On WSL2, set VOICECHAT_POCKET_TTS_CACHE_DIR to a Linux-native path (e.g.
+# ~/.cache/waffle-audio/pocket-tts) to avoid NTFS DrvFs cold-load latency.
 POCKET_TTS_CACHE_DIR: str = os.getenv(
     "VOICECHAT_POCKET_TTS_CACHE_DIR", "voiceModels/pocket-tts-cache"
 )

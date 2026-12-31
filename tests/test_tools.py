@@ -110,6 +110,34 @@ class TestDuckDuckGoSearch(unittest.TestCase):
         res = searcher.search("Prime Minister of United Kingdom right now")
         self.assertIn("UK PM: The Prime Minister of the United Kingdom.", res)
 
+    def test_location_injection_avoids_duplicate_when_comma_differs(self) -> None:
+        from services.tools.src.search import _location_present
+
+        self.assertTrue(_location_present("current weather New Delhi India", "New Delhi, India"))
+        self.assertTrue(_location_present("weather in New Delhi today", "New Delhi, India"))
+        self.assertFalse(_location_present("current weather", "New Delhi, India"))
+
+    @patch("services.tools.src.search.DDGS")
+    def test_search_uses_configured_backend_and_falls_back_to_auto(self, mock_ddgs_class: MagicMock) -> None:
+        seen_backends: list[str | None] = []
+
+        def side_effect(query, **kwargs):
+            seen_backends.append(kwargs.get("backend"))
+            if kwargs.get("backend") != "auto":
+                raise RuntimeError("fast backend failed")
+            return [{"title": "Fallback", "body": "Recovered via auto"}]
+
+        mock_instance = MagicMock()
+        mock_instance.text.side_effect = side_effect
+        mock_instance.__enter__.return_value = mock_instance
+        mock_ddgs_class.return_value = mock_instance
+
+        searcher = DuckDuckGoSearch(backend="yahoo,duckduckgo")
+        res = searcher.search("sample query")
+        self.assertIn("Recovered via auto", res)
+        self.assertIn("yahoo,duckduckgo", seen_backends)
+        self.assertIn("auto", seen_backends)
+
 
 class TestToolManager(unittest.TestCase):
     def setUp(self) -> None:
@@ -215,6 +243,43 @@ class TestToolManager(unittest.TestCase):
         self.assertTrue(manager.remove_server("test_server"))
         data_after = json.loads(self.config_path.read_text())
         self.assertNotIn("test_server", data_after["mcpServers"])
+
+    def test_concurrent_mcp_discovery_is_parallel_and_isolates_errors(self) -> None:
+        import time
+
+        self.config_path.write_text(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "s1": {"command": "cmd1"},
+                        "s2": {"command": "cmd2"},
+                        "s3": {"command": "cmd3"},
+                    }
+                }
+            )
+        )
+        manager = ToolManager(config_path=self.config_path, enable_tools=True)
+
+        def fake_list_tools(server_cfg: MCPServerConfig):
+            if server_cfg.name == "s2":
+                raise RuntimeError("boom")
+            time.sleep(0.15)
+            return [
+                MCPToolDefinition(
+                    name=f"tool_{server_cfg.name}",
+                    description=f"Tool for {server_cfg.name}",
+                    input_schema={"type": "object"},
+                    server_name=server_cfg.name,
+                )
+            ]
+
+        with patch.object(manager.mcp_client, "list_tools_sync", side_effect=fake_list_tools):
+            t0 = time.perf_counter()
+            manager.initialize(force=True)
+            elapsed = time.perf_counter() - t0
+
+        self.assertLess(elapsed, 0.30)
+        self.assertEqual(manager.installed_tool_names, {"tool_s1", "tool_s3"})
 
     def test_build_search_query_formats_intents_and_arguments(self) -> None:
         manager = ToolManager(config_path=self.config_path)
@@ -708,7 +773,9 @@ class TestPhraseManagerPCMCache(unittest.TestCase):
         }
         with patch.object(manager, "select_phrase", return_value=fixed_phrase):
             manager.play_filler("duckduckgo_search")
+            manager.wait_pending()
             manager.play_filler("duckduckgo_search")
+            manager.wait_pending()
 
         self.assertEqual(len(fake_tts.synth_calls), 1)
         self.assertEqual(mock_player.play_pcm.call_count, 2)
@@ -733,6 +800,7 @@ class TestPhraseManagerPCMCache(unittest.TestCase):
             for tts in (tts_a, tts_voice, tts_backend, tts_speed):
                 manager.set_tts(tts)
                 manager.play_filler("duckduckgo_search")
+                manager.wait_pending()
 
         self.assertEqual(manager.cache_size, 4)
         for tts in (tts_a, tts_voice, tts_backend, tts_speed):
@@ -763,9 +831,86 @@ class TestPhraseManagerPCMCache(unittest.TestCase):
         manager = PhraseManager(tts=fake_tts, audio_player=mock_player)
 
         chosen = manager.play_filler("duckduckgo_search")
+        manager.wait_pending()
         self.assertIsNotNone(chosen)
         mock_player.play_pcm.assert_not_called()
         self.assertEqual(fake_tts.speak_calls, [chosen["text"]])
+
+    def test_play_filler_does_not_block_on_cache_miss(self) -> None:
+        import time
+        import numpy as np
+
+        fake_tts = self._make_fake_tts()
+
+        def slow_synth(text: str):
+            time.sleep(0.25)
+            fake_tts.synth_calls.append(text)
+            return np.ones(240, dtype=np.float32), 24000
+
+        fake_tts.synthesize_direct = slow_synth
+        mock_player = MagicMock()
+        manager = PhraseManager(tts=fake_tts, audio_player=mock_player)
+
+        t0 = time.perf_counter()
+        chosen = manager.play_filler("duckduckgo_search")
+        elapsed = time.perf_counter() - t0
+
+        self.assertIsNotNone(chosen)
+        self.assertLess(elapsed, 0.1)
+
+        manager.wait_pending()
+        self.assertEqual(manager.cache_size, 1)
+        self.assertEqual(mock_player.play_pcm.call_count, 1)
+
+    def test_cancel_pending_fillers_skips_stale_playback_but_keeps_cache(self) -> None:
+        import threading
+        import numpy as np
+
+        fake_tts = self._make_fake_tts()
+        release_synth = threading.Event()
+        started_synth = threading.Event()
+
+        def gated_synth(text: str):
+            started_synth.set()
+            release_synth.wait(timeout=2.0)
+            fake_tts.synth_calls.append(text)
+            return np.ones(240, dtype=np.float32), 24000
+
+        fake_tts.synthesize_direct = gated_synth
+        mock_player = MagicMock()
+        manager = PhraseManager(tts=fake_tts, audio_player=mock_player)
+
+        manager.play_filler("duckduckgo_search")
+        self.assertTrue(started_synth.wait(timeout=1.0))
+        manager.cancel_pending_fillers()
+        release_synth.set()
+        manager.wait_pending()
+
+        mock_player.play_pcm.assert_not_called()
+        self.assertEqual(manager.cache_size, 1)
+
+    def test_disk_cache_persists_and_loads_without_resynthesis(self) -> None:
+        fake_tts = self._make_fake_tts()
+        mock_player = MagicMock()
+        fixed_phrase = {
+            "id": "search_1",
+            "text": "let me check.",
+            "emotion": "curious",
+            "category": "search",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            m1 = PhraseManager(tts=fake_tts, audio_player=mock_player, cache_dir=tmp)
+            with patch.object(m1, "select_phrase", return_value=fixed_phrase):
+                m1.play_filler("duckduckgo_search")
+                m1.wait_pending()
+
+            m2 = PhraseManager(tts=fake_tts, audio_player=mock_player, cache_dir=tmp)
+            with patch.object(m2, "select_phrase", return_value=fixed_phrase):
+                m2.play_filler("duckduckgo_search")
+                m2.wait_pending()
+
+        self.assertEqual(len(fake_tts.synth_calls), 1)
+        self.assertEqual(mock_player.play_pcm.call_count, 2)
 
     def test_provider_set_audio_player_wires_phrase_manager(self) -> None:
         provider = LLMProvider(LLMProviderConfig())

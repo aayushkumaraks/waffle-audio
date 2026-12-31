@@ -86,17 +86,19 @@ class ContextCompactor:
 
         non_system = [m for m in history if m.role != "system"]
         preserve_count = max(2, self.preserve_turns * 2)
+        has_prior_summary = any(m.role == "system" for m in history)
+        min_required = preserve_count + 4 if has_prior_summary else preserve_count + 1
 
-        # Do not compact if we do not have messages beyond the preserved window
-        if len(non_system) <= preserve_count:
+        # Require enough messages beyond the preserved window to avoid back-to-back churn
+        if len(non_system) < min_required:
             return False
 
         # 1. Turn count limit (turns = user + assistant pairs)
         if len(non_system) >= self.max_turns * 2:
             return True
 
-        # 2. Total character volume limit across history content
-        total_chars = sum(len(m.content or "") for m in history)
+        # 2. Total character volume limit across non-system history content
+        total_chars = sum(len(m.content or "") for m in non_system)
         if total_chars >= self.char_limit:
             return True
 
@@ -127,11 +129,11 @@ class ContextCompactor:
             name="context-compactor",
             daemon=True,
         )
-        thread.start()
         logger.info(
             "Launched background context compactor thread for history with %d messages.",
             len(snapshot),
         )
+        thread.start()
         return True
 
     def _run_worker(

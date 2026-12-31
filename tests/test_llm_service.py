@@ -118,6 +118,102 @@ class TestLLMService(unittest.TestCase):
         listener.on_generation_updated("chunk")
         listener.on_generation_completed("final")
 
+    def test_llm_service_notifies_listeners_on_generation_error(self) -> None:
+        import threading
+        from services.llm.src.llm_provider import LLMProviderError
+
+        mock_provider = MagicMock()
+        mock_provider.generate.side_effect = LLMProviderError("timeout")
+        service = LLMService(mock_provider)
+
+        err_event = threading.Event()
+        errors: list[str] = []
+
+        class ErrorListener(LLMListener):
+            def on_generation_started(self) -> None:
+                pass
+
+            def on_generation_updated(self, text: str) -> None:
+                pass
+
+            def on_generation_completed(self, text: str) -> None:
+                pass
+
+            def on_generation_error(self, error: str) -> None:
+                errors.append(error)
+                err_event.set()
+
+        listener = ErrorListener()
+        service.add_listener(listener)
+        service.start()
+        try:
+            service.generate([Message(role="user", content="Hi")])
+            self.assertTrue(err_event.wait(timeout=2.0))
+        finally:
+            service.stop()
+
+        self.assertEqual(errors, ["timeout"])
+
+    def test_on_tool_started_forwards_filler_category_and_emotion(self) -> None:
+        service = LLMService(MagicMock())
+
+        modern_calls: list[tuple] = []
+        legacy_calls: list[tuple] = []
+
+        class ModernListener(LLMListener):
+            def on_generation_started(self) -> None:
+                pass
+
+            def on_generation_updated(self, text: str) -> None:
+                pass
+
+            def on_generation_completed(self, text: str) -> None:
+                pass
+
+            def on_tool_started(
+                self,
+                tool_name: str,
+                arguments: dict,
+                phrase: str | None = None,
+                filler_category: str = "",
+                filler_emotion: str = "",
+            ) -> None:
+                modern_calls.append((tool_name, arguments, phrase, filler_category, filler_emotion))
+
+        class LegacyListener(LLMListener):
+            def on_generation_started(self) -> None:
+                pass
+
+            def on_generation_updated(self, text: str) -> None:
+                pass
+
+            def on_generation_completed(self, text: str) -> None:
+                pass
+
+            def on_tool_started(
+                self, tool_name: str, arguments: dict, phrase: str | None = None
+            ) -> None:
+                legacy_calls.append((tool_name, arguments, phrase))
+
+        service.add_listener(ModernListener())
+        service.add_listener(LegacyListener())
+        service.on_tool_started(
+            "duckduckgo_search",
+            {"query": "weather"},
+            "let me check.",
+            filler_category="weather",
+            filler_emotion="curious",
+        )
+
+        self.assertEqual(
+            modern_calls,
+            [("duckduckgo_search", {"query": "weather"}, "let me check.", "weather", "curious")],
+        )
+        self.assertEqual(
+            legacy_calls,
+            [("duckduckgo_search", {"query": "weather"}, "let me check.")],
+        )
+
 
 class TestLLMProviderTier1Optimizations(unittest.TestCase):
     def test_system_prompt_static_prefix_identical_across_minutes(self) -> None:
@@ -286,6 +382,78 @@ class TestLLMProviderTier1Optimizations(unittest.TestCase):
         self.assertEqual(tool_calls, [])
         self.assertFalse(callbacks.started)
         self.assertEqual(callbacks.updates, [])
+
+    def test_warmup_prefills_static_system_prefix_with_think_false(self) -> None:
+        from unittest.mock import patch
+        from services.llm.src.llm_provider import LLMProvider, LLMProviderConfig
+
+        provider = LLMProvider(LLMProviderConfig(assistant_name="Waffle", user_name="Alex"))
+        with patch.object(provider._client, "post") as mock_post:
+            provider._warm_up()
+
+        mock_post.assert_called_once()
+        _, kwargs = mock_post.call_args
+        payload = kwargs["json"]
+        self.assertIs(payload["think"], False)
+        self.assertIs(payload["stream"], False)
+        self.assertEqual(payload["options"]["num_predict"], 1)
+        self.assertEqual(payload["messages"][0]["role"], "system")
+        self.assertEqual(
+            payload["messages"][0]["content"],
+            provider._build_default_system_prompt(**provider._get_persona_kwargs()),
+        )
+
+    def test_past_meta_question_does_not_trigger_tool_intent(self) -> None:
+        from services.llm.src.llm_provider import LLMProvider, LLMProviderConfig, has_tool_intent
+
+        self.assertFalse(has_tool_intent("What did you search, by the way?"))
+        self.assertFalse(has_tool_intent("What did you just check?"))
+
+        provider = LLMProvider(LLMProviderConfig(tools_enabled=True), tool_manager=MagicMock())
+        history = [
+            Message(role="assistant", content="I searched for cafes."),
+            Message(role="user", content="What did you search, by the way?"),
+        ]
+        self.assertFalse(provider._guess_tool_intent(history))
+
+    def test_select_relevant_tools_preserves_mcp_tools_with_context_and_4char_keywords(self) -> None:
+        from services.llm.src.llm_provider import select_relevant_tools
+
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "duckduckgo_search",
+                    "description": "Search the web.",
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "weather_forecast",
+                    "description": "Get weather forecast and rain probability.",
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_current_time",
+                    "description": "Return the current local time.",
+                },
+            },
+        ]
+
+        selected_followup = select_relevant_tools(
+            tools,
+            "Yeah please do that",
+            context_text="Can you check the weather and rain forecast?",
+        )
+        names_followup = {t["function"]["name"] for t in selected_followup}
+        self.assertIn("weather_forecast", names_followup)
+
+        selected_time = select_relevant_tools(tools, "What time is it?")
+        names_time = {t["function"]["name"] for t in selected_time}
+        self.assertIn("get_current_time", names_time)
 
 
 if __name__ == "__main__":
