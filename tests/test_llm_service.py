@@ -387,7 +387,9 @@ class TestLLMProviderTier1Optimizations(unittest.TestCase):
         from unittest.mock import patch
         from services.llm.src.llm_provider import LLMProvider, LLMProviderConfig
 
-        provider = LLMProvider(LLMProviderConfig(assistant_name="Waffle", user_name="Alex"))
+        provider = LLMProvider(
+            LLMProviderConfig(assistant_name="Waffle", user_name="Alex", tools_enabled=False)
+        )
         with patch.object(provider._client, "post") as mock_post:
             provider._warm_up()
 
@@ -454,6 +456,98 @@ class TestLLMProviderTier1Optimizations(unittest.TestCase):
         selected_time = select_relevant_tools(tools, "What time is it?")
         names_time = {t["function"]["name"] for t in selected_time}
         self.assertIn("get_current_time", names_time)
+
+    def test_select_relevant_tools_keeps_weather_forecast_slim_and_selects_stock_tool(
+        self,
+    ) -> None:
+        from services.llm.src.llm_provider import has_tool_intent, select_relevant_tools
+
+        tools = [
+            {"type": "function", "function": {"name": "duckduckgo_search", "description": "Search the web."}},
+            {"type": "function", "function": {"name": "get_stock_price", "description": "Get live stock price, ticker, quote."}},
+            {"type": "function", "function": {"name": "get_weather_forecast", "description": "Get weather forecast."}},
+            {"type": "function", "function": {"name": "geocode_location", "description": "Geocode a location."}},
+            {"type": "function", "function": {"name": "interpret_weather_code", "description": "Interpret weather code."}},
+            {"type": "function", "function": {"name": "batch_get_weather_forecasts", "description": "Batch weather forecast."}},
+            {"type": "function", "function": {"name": "get_marine_forecast", "description": "Get marine weather forecast."}},
+            {"type": "function", "function": {"name": "get_air_quality", "description": "Get air quality forecast."}},
+        ]
+
+        weather_names = {
+            t["function"]["name"]
+            for t in select_relevant_tools(tools, "How is the weather today?")
+        }
+        self.assertEqual(weather_names, {"duckduckgo_search", "get_weather_forecast"})
+
+        self.assertTrue(has_tool_intent("What is the current Nvidia stock price?"))
+        stock_names = {
+            t["function"]["name"]
+            for t in select_relevant_tools(tools, "What is the current Nvidia stock price?")
+        }
+        self.assertIn("get_stock_price", stock_names)
+        self.assertIn("duckduckgo_search", stock_names)
+
+    def test_select_core_and_relevant_tools_always_keeps_four_core_tools_and_excludes_bloat(
+        self,
+    ) -> None:
+        from services.llm.src.llm_provider import select_core_and_relevant_tools
+
+        tools = [
+            {"type": "function", "function": {"name": "duckduckgo_search", "description": "Search the web."}},
+            {"type": "function", "function": {"name": "get_stock_price", "description": "Get live stock price."}},
+            {"type": "function", "function": {"name": "get_weather_forecast", "description": "Get weather forecast."}},
+            {"type": "function", "function": {"name": "get_current_time", "description": "Get current time."}},
+            {"type": "function", "function": {"name": "convert_time", "description": "Convert time between zones."}},
+            {"type": "function", "function": {"name": "geocode_location", "description": "Geocode a location."}},
+            {"type": "function", "function": {"name": "interpret_weather_code", "description": "Interpret weather code."}},
+            {"type": "function", "function": {"name": "batch_get_weather_forecasts", "description": "Batch weather forecast."}},
+            {"type": "function", "function": {"name": "get_air_quality", "description": "Get air quality forecast."}},
+        ]
+
+        core_expected = {
+            "duckduckgo_search",
+            "get_stock_price",
+            "get_weather_forecast",
+            "get_current_time",
+        }
+        casual_names = {
+            t["function"]["name"]
+            for t in select_core_and_relevant_tools(tools, "Hey, how's it going?")
+        }
+        self.assertEqual(casual_names, core_expected)
+
+        aqi_names = {
+            t["function"]["name"]
+            for t in select_core_and_relevant_tools(tools, "What is the air quality right now?")
+        }
+        self.assertEqual(aqi_names, core_expected | {"get_air_quality"})
+
+    def test_warmup_uses_tool_prompt_and_core_tools_when_tools_enabled(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from services.llm.src.llm_provider import LLMProvider, LLMProviderConfig
+
+        all_tools = [
+            {"type": "function", "function": {"name": "duckduckgo_search", "description": "Search the web."}},
+            {"type": "function", "function": {"name": "get_stock_price", "description": "Get live stock price."}},
+            {"type": "function", "function": {"name": "get_weather_forecast", "description": "Get weather forecast."}},
+            {"type": "function", "function": {"name": "get_current_time", "description": "Get current time."}},
+            {"type": "function", "function": {"name": "interpret_weather_code", "description": "Interpret weather code."}},
+            {"type": "function", "function": {"name": "batch_get_weather_forecasts", "description": "Batch weather forecast."}},
+        ]
+        mock_tm = MagicMock()
+        mock_tm.get_ollama_tools.return_value = all_tools
+        provider = LLMProvider(LLMProviderConfig(tools_enabled=True), tool_manager=mock_tm)
+
+        with patch.object(provider._client, "post") as mock_post:
+            provider._warm_up()
+            mock_post.assert_called_once()
+            sent = mock_post.call_args.kwargs["json"]
+            self.assertIn("tools", sent)
+            self.assertEqual(
+                {t["function"]["name"] for t in sent["tools"]},
+                {"duckduckgo_search", "get_stock_price", "get_weather_forecast", "get_current_time"},
+            )
+            self.assertIn("TOOL CALLING POLICY", sent["messages"][0]["content"])
 
 
 if __name__ == "__main__":

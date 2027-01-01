@@ -392,24 +392,51 @@ class TestLLMProviderToolCalling(unittest.TestCase):
         self.assertFalse(has_tool_call_keyword(""))
         self.assertFalse(has_tool_call_keyword(None))
 
-    def test_generate_omits_tools_when_no_keyword(self) -> None:
+    def test_generate_always_includes_core_tools_when_enabled_and_omits_when_disabled(self) -> None:
+        all_tools = [
+            {"type": "function", "function": {"name": "duckduckgo_search", "description": "Search the web."}},
+            {"type": "function", "function": {"name": "get_stock_price", "description": "Get live stock price."}},
+            {"type": "function", "function": {"name": "get_weather_forecast", "description": "Get weather forecast."}},
+            {"type": "function", "function": {"name": "get_current_time", "description": "Get current time."}},
+            {"type": "function", "function": {"name": "interpret_weather_code", "description": "Interpret weather code."}},
+            {"type": "function", "function": {"name": "batch_get_weather_forecasts", "description": "Batch weather forecast."}},
+            {"type": "function", "function": {"name": "geocode_location", "description": "Geocode a location."}},
+        ]
         mock_tool_manager = MagicMock()
-        mock_tool_manager.get_ollama_tools.return_value = [{"type": "function", "function": {"name": "test_tool"}}]
+        mock_tool_manager.get_ollama_tools.return_value = all_tools
         provider = LLMProvider(LLMProviderConfig(tools_enabled=True), tool_manager=mock_tool_manager)
-
-        messages = [Message(role="user", content="What is the capital of France?")]
         callbacks = DummyCallbacks()
 
-        with patch.object(provider, "_stream_or_collect_tools", return_value=([], "Paris.")) as mock_stream:
-            provider.generate(messages, callbacks)
+        expected_core = {
+            "duckduckgo_search",
+            "get_stock_price",
+            "get_weather_forecast",
+            "get_current_time",
+        }
+        for prompt in (
+            "I wonder what's the Nvidia stock trading at right now?",
+            "Not really, how's the traffic?",
+        ):
+            with self.subTest(prompt=prompt):
+                with patch.object(provider, "_stream_or_collect_tools", return_value=([], "Ok.")) as mock_stream:
+                    provider.generate([Message(role="user", content=prompt)], callbacks)
+                    mock_stream.assert_called_once()
+                    payload = mock_stream.call_args[0][0]
+                    self.assertIn("tools", payload)
+                    tool_names = {t["function"]["name"] for t in payload["tools"]}
+                    self.assertEqual(tool_names, expected_core)
+                    self.assertIn("TOOL CALLING POLICY", payload["messages"][0]["content"])
+
+        disabled_tm = MagicMock()
+        disabled_tm.get_ollama_tools.return_value = all_tools
+        disabled_provider = LLMProvider(LLMProviderConfig(tools_enabled=False), tool_manager=disabled_tm)
+        with patch.object(disabled_provider, "_stream_or_collect_tools", return_value=([], "Paris.")) as mock_stream:
+            disabled_provider.generate([Message(role="user", content="What is the capital of France?")], callbacks)
             mock_stream.assert_called_once()
             payload = mock_stream.call_args[0][0]
-            # Tools omitted to keep context light
             self.assertNotIn("tools", payload)
-            # Default lightweight prompt without tool calling policy
-            system_msg = payload["messages"][0]["content"]
-            self.assertNotIn("TOOL CALLING POLICY", system_msg)
-            mock_tool_manager.get_ollama_tools.assert_not_called()
+            self.assertNotIn("TOOL CALLING POLICY", payload["messages"][0]["content"])
+            disabled_tm.get_ollama_tools.assert_not_called()
 
     def test_generate_includes_tools_when_keyword_present(self) -> None:
         mock_tool_manager = MagicMock()
@@ -917,6 +944,208 @@ class TestPhraseManagerPCMCache(unittest.TestCase):
         mock_player = MagicMock()
         provider.set_audio_player(mock_player)
         self.assertIs(provider.phrase_manager._audio_player, mock_player)
+
+
+class TestTargetedFixes(unittest.TestCase):
+    @patch("services.tools.src.search.DDGS")
+    def test_ddg_empty_or_no_results_exception_does_not_sweep_auto_backend(
+        self, mock_ddgs_class: MagicMock
+    ) -> None:
+        # Case 1: primary backend raises "No results found."
+        seen_backends: list[str | None] = []
+
+        def no_results_exc(query, **kwargs):
+            seen_backends.append(kwargs.get("backend"))
+            raise Exception("No results found.")
+
+        mock_instance = MagicMock()
+        mock_instance.text.side_effect = no_results_exc
+        mock_instance.__enter__.return_value = mock_instance
+        mock_ddgs_class.return_value = mock_instance
+
+        searcher = DuckDuckGoSearch(backend="yahoo,startpage")
+        res = searcher.search("weather in New Delhi India January 1 2027 afternoon")
+        self.assertIn("No search results found", res)
+        self.assertNotIn("auto", seen_backends)
+        self.assertIn("yahoo,startpage", seen_backends)
+
+        # Case 2: primary backend returns [] cleanly
+        seen_backends.clear()
+
+        def empty_list(query, **kwargs):
+            seen_backends.append(kwargs.get("backend"))
+            return []
+
+        mock_instance.text.side_effect = empty_list
+        res2 = searcher.search("weather in New Delhi India January 1 2027 afternoon")
+        self.assertIn("No search results found", res2)
+        self.assertNotIn("auto", seen_backends)
+        self.assertIn("yahoo,startpage", seen_backends)
+
+    def test_stock_quote_lookup_resolves_company_and_formats_live_quote(self) -> None:
+        from services.tools.src.finance import StockQuoteLookup
+
+        mock_client = MagicMock()
+        search_resp = MagicMock()
+        search_resp.json.return_value = {
+            "quotes": [
+                {"symbol": "NVDA", "shortname": "NVIDIA Corporation", "quoteType": "EQUITY"}
+            ]
+        }
+        search_resp.raise_for_status.return_value = None
+
+        chart_resp = MagicMock()
+        chart_resp.json.return_value = {
+            "chart": {
+                "result": [
+                    {
+                        "meta": {
+                            "symbol": "NVDA",
+                            "shortName": "NVIDIA Corporation",
+                            "currency": "USD",
+                            "fullExchangeName": "NasdaqGS",
+                            "regularMarketPrice": 134.85,
+                            "chartPreviousClose": 136.67,
+                            "regularMarketChangePercent": -1.332,
+                        }
+                    }
+                ]
+            }
+        }
+        chart_resp.raise_for_status.return_value = None
+        mock_client.get.side_effect = [search_resp, chart_resp]
+
+        lookup = StockQuoteLookup(client=mock_client)
+        result = lookup.get_quote("Nvidia")
+        for expected in ("NVIDIA Corporation", "NVDA", "134.85", "USD", "NasdaqGS", "1.33 percent"):
+            self.assertIn(expected, result)
+        self.assertNotIn("%", result)
+
+    def test_stock_quote_lookup_returns_clean_message_when_not_found(self) -> None:
+        from services.tools.src.finance import StockQuoteLookup
+
+        mock_client = MagicMock()
+        search_resp = MagicMock()
+        search_resp.json.return_value = {"quotes": []}
+        search_resp.raise_for_status.return_value = None
+
+        chart_resp = MagicMock()
+        chart_resp.json.return_value = {"chart": {"result": None, "error": {"code": "Not Found"}}}
+        chart_resp.raise_for_status.return_value = None
+        mock_client.get.side_effect = [search_resp, chart_resp]
+
+        lookup = StockQuoteLookup(client=mock_client)
+        result = lookup.get_quote("ZZZZZ")
+        self.assertIn("No live public stock quote found", result)
+
+    def test_tool_manager_exposes_and_executes_builtin_get_stock_price(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "mcp_servers.json"
+            cfg.write_text(json.dumps({"mcpServers": {}}))
+            manager = ToolManager(config_path=cfg, enable_search=True, enable_tools=True)
+            names = [t["function"]["name"] for t in manager.get_ollama_tools()]
+            self.assertIn("get_stock_price", names)
+
+            expected = "Space Exploration Technologies (SPCX) on NasdaqGS: $152.34 USD (+0.89%)."
+            with patch.object(manager.stock_lookup, "get_quote", return_value=expected) as mock_q:
+                res = manager.execute_tool("get_stock_price", {"query": "SpaceX"})
+                mock_q.assert_called_once_with("SpaceX")
+                self.assertEqual(res, expected)
+                self.assertEqual(manager.last_execution_info["server"], "built-in")
+                self.assertFalse(manager.last_execution_info["fallback"])
+
+    def test_weather_mcp_schema_exposes_location_and_auto_geocodes_with_wmo_enrichment(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "mcp_servers.json"
+            cfg.write_text(json.dumps({"mcpServers": {}}))
+            manager = ToolManager(config_path=cfg, enable_search=True, enable_tools=True)
+
+            server_cfg = MCPServerConfig(name="weather", command="uvx", args=["fake-weather"])
+            orig_schema = {
+                "type": "object",
+                "properties": {
+                    "latitude": {"type": "number"},
+                    "longitude": {"type": "number"},
+                    "daily": {"type": "string"},
+                },
+                "required": ["latitude", "longitude"],
+            }
+            weather_def = MCPToolDefinition(
+                name="get_weather_forecast",
+                description="Get weather forecast.",
+                input_schema=orig_schema,
+                server_name="weather",
+            )
+            geo_def = MCPToolDefinition(
+                name="geocode_location",
+                description="Geocode a city name.",
+                input_schema={"type": "object", "properties": {"name": {"type": "string"}}},
+                server_name="weather",
+            )
+            manager._tools = {
+                "get_weather_forecast": (server_cfg, weather_def),
+                "geocode_location": (server_cfg, geo_def),
+            }
+            manager._initialized = True
+
+            tools = manager.get_ollama_tools()
+            wf_tool = next(t for t in tools if t["function"]["name"] == "get_weather_forecast")
+            self.assertIn("location", wf_tool["function"]["parameters"]["properties"])
+            self.assertEqual(wf_tool["function"]["parameters"]["required"], [])
+            # Must not mutate original schema
+            self.assertEqual(orig_schema["required"], ["latitude", "longitude"])
+            self.assertNotIn("location", orig_schema["properties"])
+
+            calls: list[tuple[str, dict]] = []
+
+            def fake_call(sc, tool_name, arguments):
+                calls.append((tool_name, dict(arguments)))
+                if tool_name == "geocode_location":
+                    return json.dumps(
+                        {"results": [{"latitude": 28.6139, "longitude": 77.2090}]}
+                    )
+                return json.dumps(
+                    {"current_weather": {"temperature": 18.3, "weathercode": 0}}
+                )
+
+            with patch.object(manager.mcp_client, "call_tool_sync", side_effect=fake_call):
+                res1 = manager.execute_tool(
+                    "get_weather_forecast",
+                    {
+                        "location": "New Delhi, India",
+                        "daily": "temperature_2m_max, temperature_2m_min",
+                    },
+                )
+                self.assertIn("18.3", res1)
+                self.assertIn("clear sky", res1.lower())
+                self.assertEqual(calls[0], ("geocode_location", {"name": "New Delhi, India"}))
+                self.assertEqual(calls[1][0], "get_weather_forecast")
+                self.assertEqual(calls[1][1]["latitude"], 28.6139)
+                self.assertEqual(calls[1][1]["longitude"], 77.209)
+                self.assertTrue(calls[1][1]["current_weather"])
+                self.assertNotIn("location", calls[1][1])
+                self.assertEqual(
+                    calls[1][1]["daily"], "temperature_2m_max,temperature_2m_min"
+                )
+
+                # Second call reuses geocode cache
+                calls.clear()
+                res2 = manager.execute_tool(
+                    "get_weather_forecast",
+                    {"location": "New Delhi, India"},
+                )
+                self.assertIn("18.3", res2)
+                self.assertEqual([c[0] for c in calls], ["get_weather_forecast"])
+
+    def test_mcp_client_unwraps_exception_group(self) -> None:
+        from services.tools.src.mcp_client import _unwrap_exception_group
+
+        inner = ValueError("bad param")
+        grouped = ExceptionGroup("TaskGroup", [ExceptionGroup("nested", [inner])])
+        unwrapped = _unwrap_exception_group(grouped)
+        self.assertIs(unwrapped, inner)
 
 
 if __name__ == "__main__":

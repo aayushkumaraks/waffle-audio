@@ -373,6 +373,23 @@ class TestPreTTSTextSanitizer(unittest.TestCase):
         self.assertIn("X" * 150, note)
         self.assertNotIn("X" * 151, note)
 
+    def test_conversation_manager_does_not_prefix_tool_context_into_assistant_history(self) -> None:
+        mock_stt = MagicMock()
+        mock_llm = MagicMock()
+        mock_tts = MagicMock()
+        manager = ConversationManager(stt=mock_stt, llm=mock_llm, tts=mock_tts)
+
+        manager._trigger_llm("Check Nvidia stock price")
+        manager.on_tool_started("duckduckgo_search", {"query": "Nvidia stock price"})
+        manager.on_tool_completed("duckduckgo_search", "Search results: ...")
+        manager.on_generation_completed("Nvidia is trading at $134.85.")
+
+        last_msg = manager._history[-1]
+        self.assertEqual(last_msg.role, "assistant")
+        self.assertEqual(last_msg.content, "Nvidia is trading at $134.85.")
+        self.assertNotIn("(Tool context:", last_msg.content)
+        self.assertEqual(manager._tool_notes, [])
+
 
 if __name__ == "__main__":
     unittest.main()

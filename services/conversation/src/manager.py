@@ -435,9 +435,8 @@ class ConversationManager(LLMListener):
             remainder = self._chunker.finalize(text)
 
             history_text = text
-            if self._tool_notes:
-                history_text = f"(Tool context: {' | '.join(self._tool_notes)})\n{text}"
-                self._tool_notes.clear()
+            self._tool_notes.clear()
+            self._tool_args.clear()
             self._history.append(
                 Message(
                     role="assistant",

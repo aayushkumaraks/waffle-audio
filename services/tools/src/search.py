@@ -84,12 +84,12 @@ class DuckDuckGoSearch:
         self.backend = backend
 
     def _run_text_search(self, ddgs: Any, query: str, limit: int) -> list[dict[str, Any]]:
-        """Run text search using configured backend, falling back once to 'auto' if needed."""
+        """Run text search using configured backend, falling back once to 'auto' only on real errors."""
         try:
-            results = list(ddgs.text(query, max_results=limit, backend=self.backend))
-            if results:
-                return results
-        except Exception:
+            return list(ddgs.text(query, max_results=limit, backend=self.backend))
+        except Exception as exc:
+            if "no results found" in str(exc).lower():
+                return []
             if self.backend == "auto":
                 raise
             logger.debug(
@@ -97,9 +97,7 @@ class DuckDuckGoSearch:
                 query,
                 self.backend,
             )
-        if self.backend != "auto":
             return list(ddgs.text(query, max_results=limit, backend="auto"))
-        return []
 
     def search(self, query: str, max_results: int | None = None) -> str:
         """Perform a web search and format results for LLM consumption.

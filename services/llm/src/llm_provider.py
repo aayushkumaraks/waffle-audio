@@ -103,8 +103,9 @@ TOOL_RELATED_INTENT_PATTERN = re.compile(
     r"\b(?:tool[\s_-]*calls?|use\s+(?:a\s+|the\s+)?tool|call\s+(?:a\s+|the\s+)?tool)\b|"
     # 5. References to previous requests
     r"\b(?:as\s+i\s+asked|i\s+asked\s+you|asked\s+you\s+to\s+do|previously\s+asked|do\s+that|do\s+it)\b|"
-    # 6. Real-time / dynamic information: weather, news, headlines, current time/date
+    # 6. Real-time / dynamic information: weather, news, headlines, current time/date, stock quotes
     r"\b(?:weather|forecast|headlines)\b|"
+    r"\b(?:stock\s+price|share\s+price|stock\s+quote|ticker)\b|"
     r"\b(?:latest|breaking|recent|current|local|today'?s)?\s*news\b|"
     r"\bwhat(?:'s|\s+is)\s+happening\b|"
     r"\b(?:what\s+time\s+is\s+it|current\s+time|today'?s\s+date|current\s+date|what\s+is\s+today'?s\s+date)\b|"
@@ -190,6 +191,26 @@ def is_tool_promise(text: str | None) -> bool:
     return len(text) < 300 and bool(TOOL_PROMISE_PATTERN.search(text))
 
 
+_WEATHER_SYNONYMS = frozenset({
+    "weather", "temperature", "temp", "rain", "forecast", "humid", "humidity",
+    "wind", "snow", "sunny", "cloudy", "fog", "cold", "hot", "warm",
+    "degrees", "celsius", "fahrenheit",
+})
+_STOCK_SYNONYMS = frozenset({
+    "stock", "stocks", "share", "shares", "price", "ticker", "quote",
+    "nasdaq", "nyse", "market", "trading", "etf",
+})
+_BATCH_INTENT_RE = re.compile(r"\b(?:batch|compare|multiple|several|both)\b", re.I)
+_COORD_INTENT_RE = re.compile(r"\b(?:coord|coordinates|latitude|longitude|geocode)\b", re.I)
+_MARINE_INTENT_RE = re.compile(r"\b(?:marine|ocean|sea|wave|waves|surf|tide|tides)\b", re.I)
+_HISTORICAL_INTENT_RE = re.compile(
+    r"\b(?:historical|history|past|yesterday|last\s+(?:week|month|year))\b", re.I
+)
+_AIR_QUALITY_INTENT_RE = re.compile(
+    r"\b(?:air\s+quality|aqi|pollution|pollen|smog|uv\s+index)\b", re.I
+)
+
+
 def select_relevant_tools(
     tools: list[dict[str, Any]],
     user_text: str | None,
@@ -201,7 +222,11 @@ def select_relevant_tools(
     """
     combined = f"{user_text or ''} {context_text or ''}".strip()
     combined_lower = combined.lower()
-    words = set(re.findall(r"[a-z]{4,}", combined_lower))
+    words = set(re.findall(r"[a-z]{3,}", combined_lower))
+    if words & _WEATHER_SYNONYMS:
+        words |= {"weather", "forecast"}
+    if words & _STOCK_SYNONYMS:
+        words |= {"stock", "price", "quote", "ticker"}
     selected: list[dict[str, Any]] = []
     for tool in tools:
         fn = tool.get("function", {})
@@ -209,12 +234,55 @@ def select_relevant_tools(
         if name == "duckduckgo_search":
             selected.append(tool)
             continue
+        if name in ("interpret_weather_code", "batch_interpret_weather_codes"):
+            continue
+        if name.startswith("batch_") and not _BATCH_INTENT_RE.search(combined):
+            continue
+        if name == "geocode_location" and not _COORD_INTENT_RE.search(combined):
+            continue
+        if name == "get_marine_forecast" and not _MARINE_INTENT_RE.search(combined):
+            continue
+        if name == "get_historical_weather" and not _HISTORICAL_INTENT_RE.search(combined):
+            continue
+        if name == "get_air_quality" and not _AIR_QUALITY_INTENT_RE.search(combined):
+            continue
         keywords = set(re.findall(r"[a-z]{4,}", name.lower().replace("_", " ")))
         first_sentence = (fn.get("description") or "").lower().split(".")[0]
         keywords |= set(re.findall(r"[a-z]{4,}", first_sentence))
         keywords -= _TOOL_SELECT_STOPWORDS
         if keywords & words or name.lower() in combined_lower:
             selected.append(tool)
+    return selected
+
+
+_CORE_ALWAYS_ON_TOOLS = frozenset(
+    {
+        "duckduckgo_search",
+        "get_stock_price",
+        "get_weather_forecast",
+        "get_current_time",
+    }
+)
+
+
+def select_core_and_relevant_tools(
+    tools: list[dict[str, Any]],
+    user_text: str | None,
+    context_text: str | None = None,
+) -> list[dict[str, Any]]:
+    """Keep the 4 core always-on tools plus any additional relevant tools in original order."""
+    relevant_names = {
+        t.get("function", {}).get("name", "")
+        for t in select_relevant_tools(tools, user_text, context_text=context_text)
+    }
+    keep_names = _CORE_ALWAYS_ON_TOOLS | relevant_names
+    selected: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for tool in tools:
+        name = tool.get("function", {}).get("name", "")
+        if name in keep_names and name not in seen:
+            selected.append(tool)
+            seen.add(name)
     return selected
 
 
@@ -295,26 +363,42 @@ class LLMProvider:
     def _warm_up(self) -> None:
         if self._abort_event.is_set():
             return
+        core_tools: list[dict[str, Any]] = []
+        if self._config.tools_enabled:
+            try:
+                core_tools = select_core_and_relevant_tools(
+                    self._tool_manager.get_ollama_tools(), ""
+                )
+            except Exception:
+                core_tools = []
+        sys_prompt = (
+            self._build_tool_system_prompt(**self._get_persona_kwargs())
+            if core_tools
+            else self._build_default_system_prompt(**self._get_persona_kwargs())
+        )
+        payload: dict[str, Any] = {
+            "model": self._config.model,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": sys_prompt,
+                },
+                {"role": "user", "content": "hi"},
+            ],
+            "stream": False,
+            "think": False,
+            "keep_alive": OLLAMA_KEEP_ALIVE,
+            "options": {
+                "num_ctx": OLLAMA_NUM_CTX,
+                "num_predict": 1,
+            },
+        }
+        if core_tools:
+            payload["tools"] = core_tools
         try:
             self._client.post(
                 "/api/chat",
-                json={
-                    "model": self._config.model,
-                    "messages": [
-                        {
-                            "role": "system",
-                            "content": self._build_default_system_prompt(**self._get_persona_kwargs()),
-                        },
-                        {"role": "user", "content": "hi"},
-                    ],
-                    "stream": False,
-                    "think": False,
-                    "keep_alive": OLLAMA_KEEP_ALIVE,
-                    "options": {
-                        "num_ctx": OLLAMA_NUM_CTX,
-                        "num_predict": 1,
-                    },
-                },
+                json=payload,
                 timeout=httpx.Timeout(90.0),
             )
             logger.info("LLM model warmed up with context length %d.", OLLAMA_NUM_CTX)
@@ -403,13 +487,12 @@ class LLMProvider:
     ) -> None:
         """Generate a streamed response.
 
-        The regex is used to guess if the user's request has a probability of requiring tools.
-        When so, tool context is provided to the LLM to let it decide whether to call tools.
-        If the LLM decides not to call a tool, its conversational reply is accepted as-is.
+        When tools are enabled, always passes the slim core tool set (plus any
+        query-relevant specialized MCP tools) so the model decides natively and
+        Ollama's KV-cache prefix stays warm across turns.
         """
         self._abort_event.clear()
 
-        maybe_requires_tools = self._guess_tool_intent(messages)
         last_user_text = next((m.content for m in reversed(messages) if m.role == "user"), "")
         context_text = (
             " ".join(m.content for m in messages[-3:-1] if m.content)
@@ -417,17 +500,17 @@ class LLMProvider:
             else None
         )
         tools = (
-            select_relevant_tools(
+            select_core_and_relevant_tools(
                 self._tool_manager.get_ollama_tools(),
                 last_user_text,
                 context_text=context_text,
             )
-            if (self._config.tools_enabled and maybe_requires_tools)
+            if self._config.tools_enabled
             else []
         )
         sys_prompt = (
             self._build_tool_system_prompt(**self._get_persona_kwargs())
-            if maybe_requires_tools
+            if tools
             else self._build_default_system_prompt(**self._get_persona_kwargs())
         )
         payload = self._build_request(messages, tools=tools, system_prompt=sys_prompt)
@@ -460,10 +543,7 @@ class LLMProvider:
                 promised_without_calling = bool(payload.get("tools")) and is_tool_promise(initial_content)
                 if self._config.tools_enabled and (
                     promised_without_calling
-                    or (
-                        not payload.get("tools")
-                        and self._should_fallback_to_ddg_search(messages, initial_content)
-                    )
+                    or self._should_fallback_to_ddg_search(messages, initial_content)
                 ):
                     logger.info(
                         "Model %s; invoking DuckDuckGo fallback search.",
@@ -1056,6 +1136,8 @@ class LLMProvider:
             "- For web searches, latest news, weather, or current events, invoke duckduckgo_search.\n"
             "- If an installed MCP tool matches the function, invoke that tool.\n"
             "- Prefer specialized installed MCP tools (e.g., weather, time) over duckduckgo_search whenever an installed tool directly fits the user's request.\n"
+            "- For weather or temperature queries, invoke get_weather_forecast directly with 'location' (city name) or omit arguments for the user's default location.\n"
+            "- For stock prices, share prices, or tickers, invoke get_stock_price directly instead of duckduckgo_search.\n"
             "- If the user's message does not require live information or external tools, reply directly with conversational speech without invoking any tools.\n"
             "- NEVER emit conversational text saying you are searching, looking up, checking updates, or asking for time (e.g. do NOT say 'I am searching', 'looking that up', 'checking updates', 'please give me a moment', or 'I will be with you in a moment'). You cannot search in the background. If you need information, you MUST execute the tool call right now.\n"
             "- Formulate complete, standalone search queries: if the user refers to previous context or pronouns (e.g., 'search it', 'look that up', 'check for that'), resolve the topic into a complete standalone search query (e.g. query='positive news events New Delhi').\n"

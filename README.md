@@ -72,7 +72,7 @@ When external tools or DuckDuckGo searches are executed, Waffle synthesizes natu
 |---|---:|---|
 | **Intent Analysis & Tool Decision** | **<25 ms** | Dynamically evaluates intent before Ollama generation |
 | **Spoken Bridge Phrase Audio Start** | **0.1 ms (cached PCM hit)** | Cached PCM playback (vs `~0.50 s` uncached; cold miss runs async) |
-| **DuckDuckGo Web Search Execution** | **1.98 s** | Fast-backend successful query (0-result queries tracked in `plan.md` `2.5`) |
+| **DuckDuckGo Web Search Execution** | **1.98 s** | Fast-backend successful query (0-result queries short-circuit without full-backend sweeps) |
 | **Follow-Up LLM Time To First Token** | **0.39 s** | Ingests search findings and starts token generation |
 | **Follow-Up LLM Full Response** | **0.86 s** | Generates concise, spoken-friendly factual answer |
 | **Overall Tool Turn Latency** | **4.38 s** | Acknowledges query immediately with speech while background lookup completes |
