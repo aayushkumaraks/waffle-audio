@@ -8,7 +8,7 @@ from .benchmark import (
 )
 from .compactor import ContextCompactor
 from .manager import ConversationManager
-from .sentence_gate import ClauseChunker, SentenceGate
+from .sentence_gate import ClauseChunker, SentenceGate, sanitize_for_tts
 from .ui import ConversationUI
 
 __all__ = [
@@ -21,6 +21,7 @@ __all__ = [
     "ToolExecutionMetric",
     "TurnMetric",
     "get_benchmark_tracker",
+    "sanitize_for_tts",
 ]
 
 

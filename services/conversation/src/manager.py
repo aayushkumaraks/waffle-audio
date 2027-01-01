@@ -19,7 +19,7 @@ from services.stt.src import STTListener, STTService
 from services.llm.src import LLMListener, LLMService
 from services.tts.src import TTSService
 from .compactor import ContextCompactor
-from .sentence_gate import ClauseChunker, SentenceGate
+from .sentence_gate import ClauseChunker, SentenceGate, sanitize_for_tts
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +38,19 @@ class _STTListenerAdapter(STTListener):
 
     def on_transcript_completed(self, text: str) -> None:
         self._manager._handle_transcript_completed(text)
+
+
+class _VADListenerAdapter:
+    """Adapts VAD events to SentenceGate timing hints."""
+
+    def __init__(self, manager: "ConversationManager") -> None:
+        self._manager = manager
+
+    def on_speech_started(self) -> None:
+        self._manager._gate.notify_speech_active()
+
+    def on_speech_ended(self) -> None:
+        self._manager._gate.notify_speech_ended()
 
 
 class ConversationManager(LLMListener):
@@ -71,6 +84,7 @@ class ConversationManager(LLMListener):
         self._last_assistant_turn_time: float = 0.0
 
         self._stt_listener = _STTListenerAdapter(self)
+        self._vad_listener = _VADListenerAdapter(self)
 
         self._history: list[Message] = []
 
@@ -130,6 +144,11 @@ class ConversationManager(LLMListener):
         """Returns a copy of the conversation history."""
         with self._state_lock:
             return self._history.copy()
+
+    @property
+    def vad_listener(self) -> _VADListenerAdapter:
+        """VAD listener forwarding speech start/end timing hints to SentenceGate."""
+        return self._vad_listener
 
     @property
     def is_generating(self) -> bool:
@@ -291,11 +310,31 @@ class ConversationManager(LLMListener):
             self._tool_args.clear()
             self._tool_notes.clear()
             prev_history = list(self._history)
-            self._history.append(Message(role="user", content=text))
-            self._prune_history()
+            was_pending = self._pending_generation
+            if was_pending and self._history and self._history[-1].role == "user":
+                merged = f"{self._history[-1].content} {text}".strip()
+                self._history[-1] = Message(role="user", content=merged)
+                text = merged
+            else:
+                self._history.append(Message(role="user", content=text))
+                self._prune_history()
             history_snapshot = list(self._history)
             self._pending_generation = True
             self._partial_reply = ""
+            self._chunker.reset()
+
+        if was_pending:
+            logger.info("Coalescing overlapping user continuation into active turn: '%s'", text)
+            if hasattr(self._llm, "abort"):
+                try:
+                    self._llm.abort()
+                except Exception:
+                    logger.exception("Error aborting superseded LLM generation.")
+            if hasattr(self._tts, "interrupt"):
+                try:
+                    self._tts.interrupt()
+                except Exception:
+                    logger.exception("Error interrupting superseded TTS output.")
 
         logger.info(
             "[CONVERSATION] Processing user turn (history len=%d, text len=%d): '%s'",
@@ -348,8 +387,11 @@ class ConversationManager(LLMListener):
             self._speak(chunk)
 
     def _speak(self, text: str) -> None:
+        cleaned = sanitize_for_tts(text)
+        if not cleaned:
+            return
         try:
-            self._tts.speak(text)
+            self._tts.speak(cleaned)
         except Exception:
             logger.exception("Could not queue speech.")
 
@@ -367,11 +409,20 @@ class ConversationManager(LLMListener):
         fallback: bool = False,
         server: str = "mcp",
     ) -> None:
-        excerpt = re.sub(r"\s+", " ", str(result or "")).strip()[:500]
+        excerpt = re.sub(r"\s+", " ", str(result or "")).strip()[:150]
         with self._state_lock:
             arg_list = self._tool_args.get(tool_name)
             args = arg_list.pop(0) if arg_list else {}
             self._tool_notes.append(f"Used {tool_name} with {args}. Result: {excerpt}")
+
+    def on_generation_error(self, error: str) -> None:
+        logger.warning("LLM generation error received by ConversationManager: %s", error)
+        with self._state_lock:
+            self._pending_generation = False
+            self._partial_reply = ""
+            self._tool_notes.clear()
+            self._tool_args.clear()
+            self._chunker.reset()
 
     def on_generation_completed(self, text: str) -> None:
         with self._state_lock:
@@ -384,9 +435,8 @@ class ConversationManager(LLMListener):
             remainder = self._chunker.finalize(text)
 
             history_text = text
-            if self._tool_notes:
-                history_text = f"(Tool context: {' | '.join(self._tool_notes)})\n{text}"
-                self._tool_notes.clear()
+            self._tool_notes.clear()
+            self._tool_args.clear()
             self._history.append(
                 Message(
                     role="assistant",

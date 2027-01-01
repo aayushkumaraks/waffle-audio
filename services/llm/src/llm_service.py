@@ -29,7 +29,12 @@ class LLMListener(ABC):
         ...
 
     def on_tool_started(
-        self, tool_name: str, arguments: dict, phrase: str | None = None
+        self,
+        tool_name: str,
+        arguments: dict,
+        phrase: str | None = None,
+        filler_category: str = "",
+        filler_emotion: str = "",
     ) -> None:
         pass
 
@@ -45,6 +50,10 @@ class LLMListener(ABC):
 
     def record_followup_llm(self, first_token_dur: float, full_dur: float) -> None:
         """Called to record follow-up LLM stream timings after tool execution."""
+        pass
+
+    def on_generation_error(self, error: str) -> None:
+        """Called when LLM generation fails or times out."""
         pass
 
 
@@ -191,15 +200,29 @@ class LLMService(LLMCallbacks):
             listener.on_generation_completed(text)
 
     def on_tool_started(
-        self, tool_name: str, arguments: dict, phrase: str | None = None
+        self,
+        tool_name: str,
+        arguments: dict,
+        phrase: str | None = None,
+        filler_category: str = "",
+        filler_emotion: str = "",
     ) -> None:
         """Dispatch tool started."""
         for listener in self._snapshot_listeners():
             try:
                 try:
-                    listener.on_tool_started(tool_name, arguments, phrase)
+                    listener.on_tool_started(
+                        tool_name,
+                        arguments,
+                        phrase,
+                        filler_category=filler_category,
+                        filler_emotion=filler_emotion,
+                    )
                 except TypeError:
-                    listener.on_tool_started(tool_name, arguments)
+                    try:
+                        listener.on_tool_started(tool_name, arguments, phrase)
+                    except TypeError:
+                        listener.on_tool_started(tool_name, arguments)
             except Exception:
                 logger.debug("Error in listener on_tool_started", exc_info=True)
 
@@ -235,6 +258,15 @@ class LLMService(LLMCallbacks):
                 except Exception:
                     logger.debug("Error in listener record_followup_llm", exc_info=True)
 
+    def on_generation_error(self, error: str) -> None:
+        """Notify listeners that LLM generation failed or timed out."""
+        for listener in self._snapshot_listeners():
+            if hasattr(listener, "on_generation_error"):
+                try:
+                    listener.on_generation_error(error)
+                except Exception:
+                    logger.debug("Error in listener on_generation_error", exc_info=True)
+
 
     @property
     def phrase_manager(self):
@@ -263,5 +295,7 @@ class LLMService(LLMCallbacks):
                     messages=messages,
                     callbacks=self,
                 )
-            except Exception:
+            except Exception as exc:
                 logger.exception("LLM generation failed.")
+                if not self._shutdown.is_set():
+                    self.on_generation_error(str(exc))

@@ -15,6 +15,7 @@ from typing import Callable
 import numpy as np
 import numpy.typing as npt
 
+from constants import FILLER_CACHE_DIR
 from services.audio.src import AudioPlaybackListener, AudioPlayer
 from services.audio_processing.src import (
     AcousticEchoCanceller,
@@ -71,8 +72,10 @@ class UnifiedPipeline:
         # Connect TTS to Player
         self.tts.add_listener(self.player)
 
-        # Connect PhraseManager to active TTS pipeline for on-the-go filler synthesis
+        # Connect PhraseManager to active TTS pipeline and player for cached filler playback
         self.provider.set_tts(self.tts)
+        self.provider.set_audio_player(self.player)
+        self.provider.phrase_manager.set_cache_dir(FILLER_CACHE_DIR)
 
 
         # Wire conversation manager
@@ -93,6 +96,7 @@ class UnifiedPipeline:
             llm=self.llm,
         )
         self.vad.add_listener(self.barge_in_controller)
+        self.vad.add_listener(self.manager.vad_listener)
 
         # Feed audio player playback monitor to AEC reference input
         self.player.add_playback_monitor(self.echo_canceller.feed_reference)
@@ -129,6 +133,10 @@ class UnifiedPipeline:
                 raise
 
             self._started = True
+            self.provider.phrase_manager.prewarm_cache_async(
+                categories=("search", "weather", "time", "general"),
+                phrases_per_category=2,
+            )
             logger.info("Unified voice pipeline started in-process.")
 
     def stop(self) -> None:

@@ -103,6 +103,16 @@ def _validate_sse_url(url: str) -> str:
     return parsed.geturl()
 
 
+def _unwrap_exception_group(exc: BaseException) -> Exception:
+    """Recursively unwrap BaseExceptionGroup to its first leaf Exception."""
+    current: BaseException = exc
+    while isinstance(current, BaseExceptionGroup) and current.exceptions:
+        current = current.exceptions[0]
+    if isinstance(current, Exception):
+        return current
+    return RuntimeError(str(current))
+
+
 def _run_coro_sync(coro: Coroutine[Any, Any, _T]) -> _T:
     """Run an async coroutine safely even if the caller thread already has a running event loop."""
     try:
@@ -241,10 +251,16 @@ class MCPClientManager:
 
     def list_tools_sync(self, config: MCPServerConfig) -> list[MCPToolDefinition]:
         """Synchronous wrapper for list_tools_for_server."""
-        return _run_coro_sync(self.list_tools_for_server(config))
+        try:
+            return _run_coro_sync(self.list_tools_for_server(config))
+        except BaseExceptionGroup as exc:
+            raise _unwrap_exception_group(exc) from exc
 
     def call_tool_sync(
         self, config: MCPServerConfig, tool_name: str, arguments: dict[str, Any]
     ) -> str:
         """Synchronous wrapper for call_tool."""
-        return _run_coro_sync(self.call_tool(config, tool_name, arguments))
+        try:
+            return _run_coro_sync(self.call_tool(config, tool_name, arguments))
+        except BaseExceptionGroup as exc:
+            raise _unwrap_exception_group(exc) from exc

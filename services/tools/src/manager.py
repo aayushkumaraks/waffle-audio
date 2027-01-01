@@ -1,12 +1,14 @@
 """Central Tool Manager uniting MCP servers and DuckDuckGo search fallback."""
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +19,7 @@ from constants import (
     TOOLS_ENABLED,
     is_benchmark_enabled,
 )
+from .finance import StockQuoteLookup
 from .mcp_client import (
     MCPClientManager,
     MCPServerConfig,
@@ -27,6 +30,60 @@ from .mcp_client import (
 from .search import DuckDuckGoSearch
 
 logger = logging.getLogger(__name__)
+
+_WMO_WEATHER_CODES: dict[int, str] = {
+    0: "clear sky",
+    1: "mainly clear",
+    2: "partly cloudy",
+    3: "overcast",
+    45: "fog",
+    48: "depositing rime fog",
+    51: "light drizzle",
+    53: "moderate drizzle",
+    55: "dense drizzle",
+    56: "light freezing drizzle",
+    57: "dense freezing drizzle",
+    61: "slight rain",
+    63: "moderate rain",
+    65: "heavy rain",
+    66: "light freezing rain",
+    67: "heavy freezing rain",
+    71: "slight snow fall",
+    73: "moderate snow fall",
+    75: "heavy snow fall",
+    77: "snow grains",
+    80: "slight rain showers",
+    81: "moderate rain showers",
+    82: "violent rain showers",
+    85: "slight snow showers",
+    86: "heavy snow showers",
+    95: "thunderstorm",
+    96: "thunderstorm with slight hail",
+    99: "thunderstorm with heavy hail",
+}
+
+
+def _enrich_weather_result(raw_result: str) -> str:
+    """Annotate JSON Open-Meteo responses with a human-readable weather_description."""
+    if not raw_result or not raw_result.lstrip().startswith("{"):
+        return raw_result
+    try:
+        data = json.loads(raw_result)
+    except Exception:
+        return raw_result
+    if not isinstance(data, dict):
+        return raw_result
+    changed = False
+    current = data.get("current_weather")
+    if isinstance(current, dict) and "weathercode" in current and "weather_description" not in current:
+        try:
+            code = int(current["weathercode"])
+        except (TypeError, ValueError):
+            code = -1
+        if code in _WMO_WEATHER_CODES:
+            current["weather_description"] = _WMO_WEATHER_CODES[code]
+            changed = True
+    return json.dumps(data) if changed else raw_result
 
 _SECRET_KEY_PATTERN = re.compile(r"(token|secret|key|password|auth|credential)", re.I)
 
@@ -70,12 +127,14 @@ class ToolManager:
         self.enable_search = enable_search
         self.enable_tools = enable_tools
         self.search = DuckDuckGoSearch(max_results=search_max_results)
+        self.stock_lookup = StockQuoteLookup()
         self.mcp_client = MCPClientManager(timeout=timeout)
 
         self._lock = threading.Lock()
         self._servers: dict[str, MCPServerConfig] = {}
         # tool_name -> (server_config, tool_definition)
         self._tools: dict[str, tuple[MCPServerConfig, MCPToolDefinition]] = {}
+        self._geocode_cache: dict[str, tuple[float, float]] = {}
         self._initialized = False
         self._last_execution_info: dict[str, Any] = {}
 
@@ -118,14 +177,34 @@ class ToolManager:
             logger.info("Tool calling is disabled via configuration.")
             return discovered
 
-        for name, server_cfg in servers.items():
-            try:
-                tools = self.mcp_client.list_tools_sync(server_cfg)
-                for tool in tools:
-                    discovered[tool.name] = (server_cfg, tool)
-                logger.info("Discovered %d tools from MCP server '%s'.", len(tools), name)
-            except Exception as exc:
-                logger.warning("Failed to discover tools from MCP server '%s': %s", name, exc)
+        if len(servers) <= 1:
+            for name, server_cfg in servers.items():
+                try:
+                    tools = self.mcp_client.list_tools_sync(server_cfg)
+                    for tool in tools:
+                        discovered[tool.name] = (server_cfg, tool)
+                    logger.info("Discovered %d tools from MCP server '%s'.", len(tools), name)
+                except Exception as exc:
+                    logger.warning("Failed to discover tools from MCP server '%s': %s", name, exc)
+            return discovered
+
+        ordered_items = list(servers.items())
+        with ThreadPoolExecutor(
+            max_workers=min(len(ordered_items), 4),
+            thread_name_prefix="mcp-discover",
+        ) as executor:
+            futures = [
+                (name, server_cfg, executor.submit(self.mcp_client.list_tools_sync, server_cfg))
+                for name, server_cfg in ordered_items
+            ]
+            for name, server_cfg, future in futures:
+                try:
+                    tools = future.result()
+                    for tool in tools:
+                        discovered[tool.name] = (server_cfg, tool)
+                    logger.info("Discovered %d tools from MCP server '%s'.", len(tools), name)
+                except Exception as exc:
+                    logger.warning("Failed to discover tools from MCP server '%s': %s", name, exc)
         return discovered
 
     def initialize(self, force: bool = False) -> None:
@@ -170,18 +249,58 @@ class ToolManager:
 
             # 1. Add all discovered MCP tools
             for tool_name, (_, tool_def) in self._tools.items():
+                description = tool_def.description
+                parameters = tool_def.input_schema
+                if tool_name == "get_weather_forecast":
+                    parameters = copy.deepcopy(tool_def.input_schema or {"type": "object", "properties": {}})
+                    props = parameters.setdefault("properties", {})
+                    props.setdefault(
+                        "location",
+                        {
+                            "type": "string",
+                            "description": "City or place name (e.g. 'New Delhi, India'). Omit to use the user's default location.",
+                        },
+                    )
+                    parameters["required"] = []
+                    hint = "Pass 'location' (city name) or omit to use the user's default location."
+                    if hint not in description:
+                        description = f"{description} {hint}".strip()
                 tools_list.append(
                     {
                         "type": "function",
                         "function": {
                             "name": tool_def.name,
-                            "description": tool_def.description,
-                            "parameters": tool_def.input_schema,
+                            "description": description,
+                            "parameters": parameters,
                         },
                     }
                 )
 
-            # 2. Add DuckDuckGo Search as a first-class search tool
+            # 2. Add built-in live stock quote lookup tool
+            tools_list.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "get_stock_price",
+                        "description": (
+                            "Get the live public stock price, ticker symbol, exchange, and daily percent change "
+                            "for a company or ticker using Yahoo Finance (e.g. 'Nvidia', 'NVDA', 'Intel', 'SpaceX')."
+                        ),
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "query": {
+                                    "type": "string",
+                                    "description": "Company name or stock ticker symbol.",
+                                }
+                            },
+                            "required": ["query"],
+                        },
+                    },
+                }
+            )
+
+            # 3. Add DuckDuckGo Search as a first-class search tool
             if self.enable_search:
                 tools_list.append(
                     {
@@ -296,6 +415,80 @@ class ToolManager:
             return "Web search is disabled via configuration."
         return self.search.search(str(query))
 
+    def _resolve_geocode(self, server_cfg: MCPServerConfig, location: str) -> tuple[float, float] | None:
+        key = location.strip().lower()
+        if not key:
+            return None
+        with self._lock:
+            cached = self._geocode_cache.get(key)
+            has_geocode_tool = "geocode_location" in self._tools
+        if cached is not None:
+            return cached
+        if not has_geocode_tool:
+            return None
+        try:
+            raw = self.mcp_client.call_tool_sync(server_cfg, "geocode_location", {"name": location.strip()})
+            data = json.loads(raw)
+            results = data.get("results") if isinstance(data, dict) else (data if isinstance(data, list) else None)
+            if results and isinstance(results[0], dict):
+                lat = float(results[0]["latitude"])
+                lon = float(results[0]["longitude"])
+                with self._lock:
+                    self._geocode_cache[key] = (lat, lon)
+                return (lat, lon)
+        except Exception as exc:
+            logger.debug("Auto-geocoding '%s' failed: %s", location, exc)
+        return None
+
+    def _normalize_mcp_arguments(
+        self, name: str, args: dict[str, Any], server_cfg: MCPServerConfig
+    ) -> dict[str, Any]:
+        """Normalize LLM arguments for common MCP weather and time tools."""
+        norm = dict(args or {})
+        from constants import USER_LOCATION, USER_TIMEZONE
+
+        default_tz = USER_TIMEZONE or "Etc/UTC"
+        if name == "get_current_time" and "timezone" not in norm:
+            norm["timezone"] = default_tz
+        elif name == "convert_time":
+            if "source_timezone" not in norm:
+                norm["source_timezone"] = default_tz
+            if "target_timezone" not in norm:
+                norm["target_timezone"] = default_tz
+        elif name == "geocode_location":
+            if "name" not in norm:
+                for alias in ("location", "city", "place", "query"):
+                    val = norm.pop(alias, None)
+                    if val:
+                        norm["name"] = str(val).strip()
+                        break
+        elif name == "get_weather_forecast":
+            for csv_key in ("daily", "hourly", "current"):
+                if isinstance(norm.get(csv_key), str):
+                    norm[csv_key] = ",".join(
+                        part.strip() for part in norm[csv_key].split(",") if part.strip()
+                    )
+            loc = None
+            for alias in ("location", "city", "place"):
+                val = norm.pop(alias, None)
+                if val and not loc:
+                    loc = str(val).strip()
+            has_coords = norm.get("latitude") is not None and norm.get("longitude") is not None
+            if has_coords:
+                try:
+                    norm["latitude"] = float(norm["latitude"])
+                    norm["longitude"] = float(norm["longitude"])
+                except (TypeError, ValueError):
+                    has_coords = False
+            if not has_coords:
+                target_loc = loc or USER_LOCATION
+                if target_loc:
+                    coords = self._resolve_geocode(server_cfg, target_loc)
+                    if coords is not None:
+                        norm["latitude"], norm["longitude"] = coords
+            norm.setdefault("current_weather", True)
+        return norm
+
     def execute_tool(self, name: str, arguments: dict[str, Any] | None = None) -> str:
         """Execute a tool by name, with automatic DuckDuckGo fallback and benchmark timing."""
         t_start = time.perf_counter()
@@ -314,8 +507,19 @@ class ToolManager:
             query = self._build_search_query(name, args)
             result = self._run_search_or_disabled(query)
 
+        # 2. Built-in Yahoo Finance live stock quote lookup
+        elif name == "get_stock_price":
+            server_name = "built-in"
+            query = (
+                args.get("query")
+                or args.get("symbol")
+                or args.get("ticker")
+                or self._build_search_query(name, args)
+            )
+            result = self.stock_lookup.get_quote(str(query))
+
         else:
-            # 2. Check if tool is provided by an installed MCP server
+            # 3. Check if tool is provided by an installed MCP server
             with self._lock:
                 needs_init = not self._initialized and not self._tools
             if needs_init:
@@ -326,16 +530,7 @@ class ToolManager:
             if tool_entry is not None:
                 server_cfg, tool_def = tool_entry
                 server_name = server_cfg.name
-                # Normalize missing required arguments for common MCP tools
-                if name == "get_current_time" and "timezone" not in args:
-                    args = dict(args)
-                    args["timezone"] = "Etc/UTC"
-                elif name == "convert_time":
-                    args = dict(args)
-                    if "source_timezone" not in args:
-                        args["source_timezone"] = "Etc/UTC"
-                    if "target_timezone" not in args:
-                        args["target_timezone"] = "Etc/UTC"
+                args = self._normalize_mcp_arguments(name, args, server_cfg)
                 try:
                     raw_result = self.mcp_client.call_tool_sync(server_cfg, name, args)
                     if self._is_unhelpful_or_error_result(raw_result, name):
@@ -351,7 +546,11 @@ class ToolManager:
                         query = self._build_search_query(name, args)
                         result = self._run_search_or_disabled(query)
                     else:
-                        result = raw_result
+                        result = (
+                            _enrich_weather_result(raw_result)
+                            if name == "get_weather_forecast"
+                            else raw_result
+                        )
                 except Exception as exc:
                     logger.warning(
                         "MCP tool '%s' on server '%s' failed: %s. Falling back to DuckDuckGo search.",

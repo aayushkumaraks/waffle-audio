@@ -5,7 +5,7 @@
 
 **Talk to a local AI the way you talk to a person. Private, fast, and fully yours.**
 
-Waffle-Audio is a real-time, voice-to-voice assistant that runs entirely on your local machine. Speak naturally, and it answers out loud in **sub-second latency (0.83s)**. No cloud APIs, no subscriptions, and your voice never leaves your computer.
+Waffle-Audio is a real-time, voice-to-voice assistant that runs entirely on your local machine. Speak naturally, and it answers out loud in **sub-second latency (0.76s)**. No cloud APIs, no subscriptions, and your voice never leaves your computer.
 
 ---
 
@@ -13,13 +13,13 @@ Waffle-Audio is a real-time, voice-to-voice assistant that runs entirely on your
 
 - **Private & 100% Offline**: Speech recognition (Moonshine), language model (Ollama), and speech synthesis (Pocket TTS / Kokoro) run locally on your device.
 - **Automatic Ollama & Host Discovery**: Setup wizard automatically detects reachable Ollama endpoints and WSL host IP gateways, verifying model availability before launch.
-- **Sub-Second Response (0.83s)**: Adaptive clause chunking streams speech tokens into voice on the first ~3 words, starting playback before the LLM finishes generating.
+- **Sub-Second Response (0.76s)**: Adaptive clause chunking streams speech tokens into voice on the first ~3 words, starting playback before the LLM finishes generating.
 - **Instant Interruption (Barge-In)**: Acoustic Echo Cancellation (AEC) subtracts speaker audio from the microphone so you can interrupt Waffle mid-sentence with <50ms reaction.
 - **Understands Natural Turn-Taking**: Adaptive sentence gate distinguishes quick punctuation pauses (250ms) from natural thinking pauses ("I want to... uh... check the weather") without interrupting you prematurely.
 - **Model Context Protocol (MCP) & Web Search**: Dynamically invokes installed MCP tools (SQLite, filesystem, GitHub, time) and automatically falls back to DuckDuckGo search for real-time news and facts.
 - **10-Second Voice Cloning**: Clone any voice from a quick 10–15s mic recording or audio file to give your assistant a custom persona.
 - **Asynchronous Context Compactor**: Background summarizer rolls older conversation history into compact memory, preventing small LLMs from slowing down over long sessions.
-- **Comprehensive Unit Test Suite**: 193 deterministic, 100% offline unit tests (with all LLM/Ollama HTTP calls simulated and enforced by a global pytest guard) covering core services, tools, setup, audit regressions, and CLI across `pytest` and `unittest`.
+- **Comprehensive Unit Test Suite**: 234 deterministic, 100% offline unit tests (with all LLM/Ollama HTTP calls simulated and enforced by a global pytest guard) covering core services, tools, setup, audit regressions, and CLI across `pytest` and `unittest`.
 - **Rich Terminal UI & Headless API**: Interactive CLI with animated ASCII waveforms, dynamic auto-scrolling dialogue, and a FastAPI + WebRTC backend service.
 
 ---
@@ -30,7 +30,7 @@ Waffle Audio is profiled to achieve sub-second, human-like conversational respon
 
 All metrics are measured directly from live sessions on the default local stack:
 - **Speech Recognition (STT)**: Moonshine (streaming local ONNX)
-- **Language Model (LLM)**: Ollama `qwen3.5:4b` (GPU accelerated, 2048 context window)
+- **Language Model (LLM)**: Ollama `qwen3.5:4b` (GPU accelerated, 4096 context window)
 - **Speech Synthesis (TTS)**: Pocket TTS (`anna` voice)
 - **Audio Pipeline**: Unified in-process event loop with raw NumPy array buffers
 
@@ -40,24 +40,24 @@ End-to-End (E2E) latency measures the elapsed time from the exact millisecond us
 
 | Conversational Mode / Turn Type | Unoptimized Baseline | Target Reference | Measured Live | Improvement vs Baseline |
 |---|---:|---:|---:|---|
-| **Conversational Fast Path** (Short turn, e.g. "It feels surreal talking to a robot") | 3.30 s | 1.60 s | **0.78 s – 0.83 s** | **~75% faster (sub-second!)** |
-| **Average Warm Turn** (Multi-sentence detailed explanation) | 3.30 s | 2.10 s | **1.12 s – 1.23 s** | **~66% faster** |
-| **First Turn (Cold Start)** (Model warmup & Hugging Face cache) | 15.00 s | 6.80 s | **5.40 s** | **~64% faster** |
+| **Conversational Fast Path** (Short turn, e.g. "Not really, but thanks for asking.") | 3.30 s | 1.60 s | **0.76 s** | **~77% faster (sub-second!)** |
+| **Average Warm Turn** (Multi-sentence detailed explanation) | 3.30 s | 2.10 s | **1.04 s – 1.14 s** | **~68% faster** |
+| **First Turn (Warm-Up Prefilled)** (Model warmup & static prefix prefill) | 15.00 s | 6.80 s | **1.27 s** | **~92% faster (TTFT 0.34 s)** |
 
 ---
 
-### 2. Stage-by-Stage Latency Breakdown (`./run.sh --verbose`)
+### 2. Stage-by-Stage Latency Breakdown (`./run.sh --verbose --benchmark`)
 
-Granular timeline recorded from verified live two-turn user interaction:
+Granular timeline recorded from verified live interaction (`2026-12-31 16:43–16:46`):
 
-| Pipeline Stage | Turn 1 (Detailed Answer) | Turn 2 (Conversational) | Target Reference | Performance Delta |
+| Pipeline Stage | Turn 1 ("Hey, what's up?") | Turn 3 ("Not really, but thanks for asking.") | Target Reference | Performance Delta |
 |---|---:|---:|---:|---|
 | **1. Sentence Gate Silence Wait** | 0.25 s | 0.25 s | 0.40 s | **-0.15 s (Faster! ✓)** |
-| **2. LLM Time To First Token (TTFT)** | 0.37 s | 0.32 s | 0.45 s | **-0.13 s (Faster! ✓)** |
-| **3. LLM Full Reply Generation** | 0.87 s | 0.61 s | 1.47 s | **-0.86 s (Faster! ✓)** |
-| **4. TTS Time To First Audio (TTFB)** | 1.16 s | 0.53 s | 1.82 s | **-1.29 s (Faster! ✓)** |
-| **★ Total Conversational E2E Latency** | **1.41 s** | **0.78 s** | **2.10 s** | **-1.32 s (Sub-Second! ✓)** |
-| **Total Turn Duration** (Full Speech Complete) | 16.72 s | 3.84 s | — | Full spoken answer |
+| **2. LLM Time To First Token (TTFT)** | 0.34 s | 0.34 s | 0.45 s | **-0.11 s (Faster! ✓)** |
+| **3. LLM Full Reply Generation** | 0.76 s | 0.67 s | 1.47 s | **-0.71 s to -0.80 s (Faster! ✓)** |
+| **4. TTS Time To First Audio (TTFB)** | 1.02 s | 0.51 s | 1.82 s | **-0.80 s to -1.31 s (Faster! ✓)** |
+| **★ Total Conversational E2E Latency** | **1.27 s** | **0.76 s** | **2.10 s** | **-0.83 s to -1.34 s (Sub-Second! ✓)** |
+| **Total Turn Duration** (Full Speech Complete) | 11.03 s | 10.15 s | — | Full spoken answer |
 
 > [!TIP]
 > **How Sub-Second Playback Works**: Traditional voice assistants wait for the LLM to complete its entire answer before sending text to TTS. Waffle Audio uses **Adaptive Clause Chunking (`ClauseChunker`)**: the first clause dispatches speech synthesis on the first ~3–4 words in <200ms TTFB, streaming audio into the speaker queue while Ollama is still generating subsequent sentences.
@@ -71,10 +71,10 @@ When external tools or DuckDuckGo searches are executed, Waffle synthesizes natu
 | Tool Pipeline Stage | Metric / Timing | Description |
 |---|---:|---|
 | **Intent Analysis & Tool Decision** | **<25 ms** | Dynamically evaluates intent before Ollama generation |
-| **Spoken Bridge Phrase Audio Start** | **~0.50 s** | Synthesizes context-aware phrase (*"Looking that up on the web..."*) |
-| **DuckDuckGo Web Search Execution** | **1.88 s** (1883 ms) | Average execution time over live queries (min: 1.77s, max: 2.00s) |
-| **Follow-Up LLM Time To First Token** | **0.40 s** | Ingests search findings and starts token generation |
-| **Follow-Up LLM Full Response** | **1.15 s** | Generates concise, spoken-friendly factual answer |
+| **Spoken Bridge Phrase Audio Start** | **0.1 ms (cached PCM hit)** | Cached PCM playback (vs `~0.50 s` uncached; cold miss runs async) |
+| **DuckDuckGo Web Search Execution** | **1.98 s** | Fast-backend successful query (0-result queries short-circuit without full-backend sweeps) |
+| **Follow-Up LLM Time To First Token** | **0.39 s** | Ingests search findings and starts token generation |
+| **Follow-Up LLM Full Response** | **0.86 s** | Generates concise, spoken-friendly factual answer |
 | **Overall Tool Turn Latency** | **4.38 s** | Acknowledges query immediately with speech while background lookup completes |
 
 ---
@@ -83,9 +83,9 @@ When external tools or DuckDuckGo searches are executed, Waffle synthesizes natu
 
 | Optimization | Architectural Mechanism | Impact |
 |---|---|---|
-| **Adaptive Clause Chunking** | Splits streaming LLM tokens on punctuation (`,`, `;`, `:`) and conjunctions; fast path triggers on 3 words | Begins speech playback in **<0.58s** before the LLM finishes generating |
+| **Adaptive Clause Chunking** | Splits streaming LLM tokens on punctuation (`,`, `;`, `:`) and subordinating conjunctions; fast path triggers on 3 words | Begins speech playback in **<0.51s** before the LLM finishes generating |
 | **Unified In-Process Event Loop** | Passes contiguous NumPy `float32` arrays directly in memory | Eliminates TCP network serialization and JSON marshaling overhead |
-| **GPU VRAM Context Capping** | Limits `OLLAMA_NUM_CTX` to 2048 tokens | Keeps model weights and KV-cache 100% in GPU VRAM (3.06 GB vs 14.3 GB), preventing slow CPU offloading |
+| **GPU VRAM Context Capping** | Limits `OLLAMA_NUM_CTX` to 4096 tokens | Keeps model weights and KV-cache 100% in GPU VRAM, preventing slow CPU offloading |
 | **Ollama Model Residency** | Sets `OLLAMA_KEEP_ALIVE=30m` | Keeps the model resident in memory across turns, avoiding cold-load penalties |
 | **Acoustic Echo Cancellation (AEC)** | Normalized Least Mean Squares (NLMS) filter cancels speaker output from microphone input | Enables instant barge-in without audio loopback or self-interruption |
 | **Asynchronous Context Compactor** | Heuristic background worker summarizes older turns (threshold: 6 turns) | Prevents context bloating from degrading LLM generation speed |

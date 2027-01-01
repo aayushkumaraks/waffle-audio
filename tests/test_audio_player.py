@@ -131,6 +131,19 @@ class TestAudioPlayer(unittest.TestCase):
         self.assertTrue(unblocked.wait(timeout=1.0), "Producer remained blocked after interrupt()")
         self.assertTrue(player._playback_queue.empty())
 
+    def test_play_pcm_enqueues_and_respects_barge_in_interrupt(self) -> None:
+        """play_pcm() enqueues cached filler PCM and interrupt() clears it and bumps generation."""
+        player = AudioPlayer()
+        chunk = np.ones(240, dtype=np.float32)
+        gen_before = player._generation
+
+        player.play_pcm(chunk, 24000, text="let me check.")
+        self.assertFalse(player._playback_queue.empty())
+
+        player.interrupt()
+        self.assertTrue(player._playback_queue.empty())
+        self.assertGreater(player._generation, gen_before)
+
 
 if __name__ == "__main__":
     unittest.main()

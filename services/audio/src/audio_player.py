@@ -167,6 +167,15 @@ class AudioPlayer(TTSListener):
     def on_synthesis_started(self) -> None:
         self._synthesizing.set()
 
+    def play_pcm(
+        self,
+        audio: AudioBuffer,
+        sample_rate: int,
+        text: str = "",
+    ) -> None:
+        """Enqueue pre-synthesized PCM audio directly, bypassing TTS engine synthesis."""
+        self.on_audio_chunk(audio, sample_rate, text=text)
+
     def on_audio_chunk(
         self,
         audio: AudioBuffer,
