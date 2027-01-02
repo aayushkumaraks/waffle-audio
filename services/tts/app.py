@@ -35,7 +35,7 @@ class _CompletionListener(TTSListener):
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Test a configured TTS backend.")
-    parser.add_argument("--backend", choices=("kokoro", "pocket"), help="Override VOICECHAT_TTS_BACKEND for this run.")
+    parser.add_argument("--backend", choices=("kokoro", "pocket", "qwen"), help="Override VOICECHAT_TTS_BACKEND for this run.")
     parser.add_argument("--text", default="Hello. This is a test of the TTS service.")
     parser.add_argument("--timeout", type=float, default=60.0)
     args = parser.parse_args()
@@ -49,7 +49,16 @@ def main() -> None:
     player.start()
     started = False
     try:
-        tts.start()
+        from services.tts.src.hf_cache import hf_download_hooks
+
+        with hf_download_hooks(
+            on_start=lambda desc: print(f"Downloading {desc} from Hugging Face...", flush=True),
+            on_end=lambda desc, ok: print(
+                f"{'Downloaded' if ok else 'Failed downloading'} {desc} from Hugging Face.",
+                flush=True,
+            ),
+        ):
+            tts.start()
         started = True
         print(f"Testing {type(tts).__name__}.")
         tts.speak(args.text)

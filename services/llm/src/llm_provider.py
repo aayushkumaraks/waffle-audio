@@ -14,9 +14,11 @@ from constants import (
     ASSISTANT_NAME,
     OLLAMA_BASE_URL,
     OLLAMA_KEEP_ALIVE,
+    OLLAMA_LLM_TOOL_MIN_PARAMS_B,
     OLLAMA_MODEL,
     OLLAMA_NUM_CTX,
     OLLAMA_NUM_PREDICT,
+    OLLAMA_TOOL_DECISION_MODE,
     TOOLS_ENABLED,
     USER_LOCATION,
     USER_NAME,
@@ -78,10 +80,46 @@ class LLMProviderConfig:
     base_url: str = OLLAMA_BASE_URL
     model: str = OLLAMA_MODEL
     tools_enabled: bool = TOOLS_ENABLED
+    tool_decision_mode: str = OLLAMA_TOOL_DECISION_MODE
+    llm_tool_min_params_b: float = OLLAMA_LLM_TOOL_MIN_PARAMS_B
     assistant_name: str | None = None
     user_name: str | None = None
     user_location: str | None = None
     user_timezone: str | None = None
+
+
+_MOE_PARAM_SIZE_RE = re.compile(
+    r"(?i)(?:^|[:\-_/\s])(\d+)\s*x\s*(\d+(?:\.\d+)?)\s*b(?=$|[:\-_/\s])"
+)
+_SINGLE_PARAM_SIZE_RE = re.compile(
+    r"(?i)(?:^|[:\-_/\s])e?(\d+(?:\.\d+)?)\s*([bm])(?=$|[:\-_/\s])"
+)
+
+
+def parse_model_parameter_size_b(model_or_size: str | None) -> float | None:
+    """Parse an Ollama model name or parameter size string into billions of parameters.
+
+    Returns ``None`` when no valid positive parameter size is found.
+    """
+    if not model_or_size:
+        return None
+    text = str(model_or_size).strip()
+    if not text:
+        return None
+
+    moe_match = _MOE_PARAM_SIZE_RE.search(text)
+    if moe_match:
+        value = float(moe_match.group(1)) * float(moe_match.group(2))
+        return value if value > 0 else None
+
+    single_match = _SINGLE_PARAM_SIZE_RE.search(text)
+    if single_match:
+        raw_val = float(single_match.group(1))
+        unit = single_match.group(2).lower()
+        value = raw_val if unit == "b" else raw_val / 1000.0
+        return value if value > 0 else None
+
+    return None
 
 
 class LLMProviderError(Exception):
@@ -324,6 +362,73 @@ class LLMProvider:
         self._response_lock = threading.Lock()
         self._active_response: httpx.Response | None = None
         self._warmup_thread: threading.Thread | None = None
+        self._detected_model_params_b: float | None = parse_model_parameter_size_b(
+            config.model
+        )
+
+    @property
+    def detected_model_params_b(self) -> float | None:
+        """Detected parameter size (in billions) for the configured Ollama model."""
+        return self._detected_model_params_b
+
+    @property
+    def effective_tool_decision_mode(self) -> str:
+        """Resolved tool decision strategy: ``'llm'`` or ``'regex'``."""
+        return "llm" if self.uses_llm_tool_decision() else "regex"
+
+    def uses_llm_tool_decision(self) -> bool:
+        """Return True when the LLM should decide tool calls natively."""
+        mode = (self._config.tool_decision_mode or "auto").strip().lower()
+        if mode == "llm":
+            return True
+        if mode == "regex":
+            return False
+        return (
+            self._detected_model_params_b is not None
+            and self._detected_model_params_b >= self._config.llm_tool_min_params_b
+        )
+
+    def _probe_model_metadata(self) -> None:
+        """Query Ollama ``/api/show`` to refine the detected model parameter size."""
+        try:
+            response = self._client.post(
+                "/api/show",
+                json={"model": self._config.model},
+                timeout=httpx.Timeout(3.0),
+            )
+            response.raise_for_status()
+            data = response.json()
+            if not isinstance(data, dict):
+                return
+
+            detected: float | None = None
+            model_info = data.get("model_info")
+            if isinstance(model_info, dict):
+                param_count = model_info.get("general.parameter_count")
+                if isinstance(param_count, (int, float)) and not isinstance(param_count, bool) and param_count > 0:
+                    detected = float(param_count) / 1e9
+
+            if detected is None:
+                details = data.get("details")
+                if isinstance(details, dict):
+                    detected = parse_model_parameter_size_b(details.get("parameter_size"))
+
+            if detected is not None and detected > 0:
+                self._detected_model_params_b = detected
+        except Exception as exc:
+            logger.debug("Could not probe model metadata via /api/show: %s", exc)
+        finally:
+            size_label = (
+                f"{self._detected_model_params_b:.2f}B"
+                if self._detected_model_params_b is not None
+                else "unknown"
+            )
+            logger.info(
+                "Model '%s' parameter size: %s (tool decision mode: %s).",
+                self._config.model,
+                size_label,
+                self.effective_tool_decision_mode,
+            )
 
     def abort(self) -> None:
         """Signal immediate abort of active LLM streaming and close active socket."""
@@ -348,6 +453,9 @@ class LLMProvider:
                 f"Unable to connect to Ollama at {self._config.base_url}."
             ) from exc
 
+        # Probe model parameter count so tool decision strategy matches model weight
+        self._probe_model_metadata()
+
         # Initialize and discover tools
         try:
             self._tool_manager.initialize()
@@ -364,7 +472,7 @@ class LLMProvider:
         if self._abort_event.is_set():
             return
         core_tools: list[dict[str, Any]] = []
-        if self._config.tools_enabled:
+        if self._config.tools_enabled and self.uses_llm_tool_decision():
             try:
                 core_tools = select_core_and_relevant_tools(
                     self._tool_manager.get_ollama_tools(), ""
@@ -499,15 +607,25 @@ class LLMProvider:
             if len(last_user_text.split()) <= 6 and len(messages) > 1
             else None
         )
-        tools = (
-            select_core_and_relevant_tools(
+        if not self._config.tools_enabled:
+            tools: list[dict[str, Any]] = []
+        elif self.uses_llm_tool_decision():
+            tools = select_core_and_relevant_tools(
                 self._tool_manager.get_ollama_tools(),
                 last_user_text,
                 context_text=context_text,
             )
-            if self._config.tools_enabled
-            else []
-        )
+        else:
+            maybe_requires_tools = self._guess_tool_intent(messages)
+            tools = (
+                select_relevant_tools(
+                    self._tool_manager.get_ollama_tools(),
+                    last_user_text,
+                    context_text=context_text,
+                )
+                if maybe_requires_tools
+                else []
+            )
         sys_prompt = (
             self._build_tool_system_prompt(**self._get_persona_kwargs())
             if tools

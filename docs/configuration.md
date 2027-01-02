@@ -27,8 +27,8 @@ uv run python setup.py --force
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `VOICECHAT_TTS_BACKEND` | string | `"pocket"` | TTS synthesis backend: `"pocket"` (ultra-fast Kyutai streaming) or `"kokoro"` (high-quality ONNX). |
-| `VOICECHAT_TTS_VOICE` | string | `"anna"` | Active voice name: `"anna"`, `"af_sarah"`, or any cloned voice name located in `cloned_voices/`. |
+| `VOICECHAT_TTS_BACKEND` | string | `"pocket"` | TTS synthesis backend: `"pocket"` (ultra-fast Kyutai streaming), `"kokoro"` (high-quality ONNX), or `"qwen"` (Qwen3-TTS 0.6B streaming). |
+| `VOICECHAT_TTS_VOICE` | string | `"anna"` | Active voice name: `"anna"`, `"af_sarah"`, `"Ryan"` (Qwen3-TTS), or any cloned voice name located in `cloned_voices/`. |
 | `VOICECHAT_TTS_SPEED` | float | `1.0` | Playback speed multiplier (e.g. `1.0`, `1.15`, `1.25`). |
 | `VOICECHAT_TTS_QUANTIZE` | boolean | `false` | When true, runs quantized model weights to save RAM/VRAM. |
 | `VOICECHAT_TTS_QUEUE_SIZE` | integer | `16` | Maximum synthesized audio chunk queue buffer size. |
@@ -81,6 +81,8 @@ uv run python setup.py --force
 | `OLLAMA_KEEP_ALIVE` | string | `"30m"` | Time to keep model resident in GPU VRAM to avoid cold loading latency. |
 | `OLLAMA_NUM_PREDICT` | integer | `160` | Maximum token reply cap (keeps answers concise and conversational). |
 | `OLLAMA_NUM_CTX` | integer | `2048` | Context window size in tokens (prevents slow CPU KV offloading). |
+| `OLLAMA_TOOL_DECISION_MODE` | string | `"auto"` | Tool decision strategy: `"auto"` (`>= OLLAMA_LLM_TOOL_MIN_PARAMS_B` uses native LLM tool choice; smaller/unknown models use regex intent gating), `"llm"`, or `"regex"`. |
+| `OLLAMA_LLM_TOOL_MIN_PARAMS_B` | float | `4.0` | Minimum Ollama model parameter count (in billions) for native LLM tool decision when mode is `"auto"`. |
 
 ---
 

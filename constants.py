@@ -122,6 +122,10 @@ OLLAMA_KEEP_ALIVE: str = os.getenv("OLLAMA_KEEP_ALIVE", "30m")
 # Hard cap on reply length (replies are spoken aloud, 2-3 short sentences).
 OLLAMA_NUM_PREDICT: int = _int_from_env("OLLAMA_NUM_PREDICT", 160)
 OLLAMA_NUM_CTX: int = _int_from_env("OLLAMA_NUM_CTX", 4096)
+# Tool decision strategy: "auto" (>= OLLAMA_LLM_TOOL_MIN_PARAMS_B uses native LLM tool choice;
+# smaller/unknown models use regex intent gating), "llm", or "regex".
+OLLAMA_TOOL_DECISION_MODE: str = os.getenv("OLLAMA_TOOL_DECISION_MODE", "auto").strip().lower()
+OLLAMA_LLM_TOOL_MIN_PARAMS_B: float = _float_from_env("OLLAMA_LLM_TOOL_MIN_PARAMS_B", 4.0)
 
 # ---------------------------------------------------------------------------
 # MCP & Tool Calling
@@ -193,6 +197,12 @@ POCKET_TTS_CACHE_DIR: str = os.getenv(
 )
 CLONED_VOICES_DIR: Path = Path(os.getenv("VOICECHAT_CLONED_VOICES_DIR", "cloned_voices"))
 TTS_QUANTIZE: bool = _bool_from_env("VOICECHAT_TTS_QUANTIZE", False)
+
+# Qwen3-TTS (0.6B) optional backend defaults
+QWEN_TTS_MODEL: str = "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
+QWEN_TTS_DEFAULT_VOICE: str = "Ryan"
+QWEN_TTS_DEFAULT_LANGUAGE: str = "English"
+QWEN_TTS_CACHE_DIR: str = "voiceModels/qwen-tts-cache"
 
 
 def list_cloned_voices(directory: Path | str | None = None) -> list[str]:
