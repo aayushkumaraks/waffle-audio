@@ -550,5 +550,244 @@ class TestLLMProviderTier1Optimizations(unittest.TestCase):
             self.assertIn("TOOL CALLING POLICY", sent["messages"][0]["content"])
 
 
+class TestLLMProviderModelAwareToolCalling(unittest.TestCase):
+    def _all_tools(self) -> list[dict]:
+        return [
+            {"type": "function", "function": {"name": "duckduckgo_search", "description": "Search the web."}},
+            {"type": "function", "function": {"name": "get_stock_price", "description": "Get live stock price."}},
+            {"type": "function", "function": {"name": "get_weather_forecast", "description": "Get weather forecast."}},
+            {"type": "function", "function": {"name": "get_current_time", "description": "Get current time."}},
+            {"type": "function", "function": {"name": "get_air_quality", "description": "Get air quality forecast."}},
+        ]
+
+    def _make_dummy_callbacks(self):
+        from services.llm.src.llm_provider import LLMCallbacks
+
+        class DummyCallbacks(LLMCallbacks):
+            def on_generation_started(self) -> None:
+                pass
+
+            def on_generation_updated(self, text: str) -> None:
+                pass
+
+            def on_generation_completed(self, text: str) -> None:
+                pass
+
+        return DummyCallbacks()
+
+    def test_parse_model_parameter_size_b(self) -> None:
+        from services.llm.src.llm_provider import parse_model_parameter_size_b
+
+        cases = [
+            ("qwen3.5:4b", 4.0),
+            ("qwen3.5:4b-q4_K_M", 4.0),
+            ("4.3B", 4.3),
+            ("7.6B", 7.6),
+            ("llama3.2:3b", 3.0),
+            ("qwen3:1.7b", 1.7),
+            ("qwen2.5:0.5b", 0.5),
+            ("smollm2:360m", 0.36),
+            ("500M", 0.5),
+            ("qwen3:30b-a3b", 30.0),
+            ("gemma3n:e4b", 4.0),
+            ("gemma3n:e2b", 2.0),
+            ("mixtral:8x7b", 56.0),
+            ("mistral:latest", None),
+            ("", None),
+            (None, None),
+        ]
+        for model_str, expected in cases:
+            with self.subTest(model_str=model_str):
+                result = parse_model_parameter_size_b(model_str)
+                if expected is None:
+                    self.assertIsNone(result)
+                else:
+                    self.assertAlmostEqual(result, expected, places=4)
+
+    def test_uses_llm_tool_decision_auto_and_overrides(self) -> None:
+        from services.llm.src.llm_provider import LLMProvider, LLMProviderConfig
+
+        # >= 4B -> llm
+        p_4b = LLMProvider(LLMProviderConfig(model="qwen3.5:4b", tool_decision_mode="auto"))
+        self.assertTrue(p_4b.uses_llm_tool_decision())
+        self.assertEqual(p_4b.effective_tool_decision_mode, "llm")
+
+        p_8b = LLMProvider(LLMProviderConfig(model="qwen3:8b", tool_decision_mode="auto"))
+        self.assertTrue(p_8b.uses_llm_tool_decision())
+        self.assertEqual(p_8b.effective_tool_decision_mode, "llm")
+
+        # < 4B -> regex
+        p_3b = LLMProvider(LLMProviderConfig(model="llama3.2:3b", tool_decision_mode="auto"))
+        self.assertFalse(p_3b.uses_llm_tool_decision())
+        self.assertEqual(p_3b.effective_tool_decision_mode, "regex")
+
+        p_1_7b = LLMProvider(LLMProviderConfig(model="qwen3:1.7b", tool_decision_mode="auto"))
+        self.assertFalse(p_1_7b.uses_llm_tool_decision())
+        self.assertEqual(p_1_7b.effective_tool_decision_mode, "regex")
+
+        # Unknown size defaults conservatively to regex
+        p_unknown = LLMProvider(LLMProviderConfig(model="custom-alias:latest", tool_decision_mode="auto"))
+        self.assertIsNone(p_unknown.detected_model_params_b)
+        self.assertFalse(p_unknown.uses_llm_tool_decision())
+        self.assertEqual(p_unknown.effective_tool_decision_mode, "regex")
+
+        # Explicit overrides
+        p_force_llm = LLMProvider(LLMProviderConfig(model="qwen3:1.7b", tool_decision_mode="llm"))
+        self.assertTrue(p_force_llm.uses_llm_tool_decision())
+        self.assertEqual(p_force_llm.effective_tool_decision_mode, "llm")
+
+        p_force_regex = LLMProvider(LLMProviderConfig(model="qwen3:8b", tool_decision_mode="regex"))
+        self.assertFalse(p_force_regex.uses_llm_tool_decision())
+        self.assertEqual(p_force_regex.effective_tool_decision_mode, "regex")
+
+        # Custom threshold
+        p_4b_thresh7 = LLMProvider(
+            LLMProviderConfig(model="qwen3.5:4b", tool_decision_mode="auto", llm_tool_min_params_b=7.0)
+        )
+        self.assertFalse(p_4b_thresh7.uses_llm_tool_decision())
+        p_8b_thresh7 = LLMProvider(
+            LLMProviderConfig(model="qwen3:8b", tool_decision_mode="auto", llm_tool_min_params_b=7.0)
+        )
+        self.assertTrue(p_8b_thresh7.uses_llm_tool_decision())
+
+    def test_probe_model_metadata_from_api_show(self) -> None:
+        from unittest.mock import patch
+        import httpx
+        from services.llm.src.llm_provider import LLMProvider, LLMProviderConfig
+
+        # Case 1: details.parameter_size -> 7.6B -> llm
+        provider = LLMProvider(
+            LLMProviderConfig(model="custom-alias:latest", tool_decision_mode="auto"),
+            tool_manager=MagicMock(),
+        )
+        ver_resp = MagicMock()
+        ver_resp.raise_for_status.return_value = None
+        show_resp = MagicMock()
+        show_resp.raise_for_status.return_value = None
+        show_resp.json.return_value = {"details": {"parameter_size": "7.6B"}}
+
+        with (
+            patch.object(provider._client, "get", return_value=ver_resp),
+            patch.object(provider._client, "post", return_value=show_resp),
+            patch.object(provider, "_warm_up"),
+        ):
+            provider.start()
+            provider.stop()
+
+        self.assertAlmostEqual(provider.detected_model_params_b, 7.6, places=2)
+        self.assertTrue(provider.uses_llm_tool_decision())
+
+        # Case 2: model_info.general.parameter_count -> 3.2B -> regex
+        provider2 = LLMProvider(
+            LLMProviderConfig(model="custom-alias:latest", tool_decision_mode="auto"),
+            tool_manager=MagicMock(),
+        )
+        show_resp2 = MagicMock()
+        show_resp2.raise_for_status.return_value = None
+        show_resp2.json.return_value = {"model_info": {"general.parameter_count": 3_200_000_000}}
+
+        with (
+            patch.object(provider2._client, "get", return_value=ver_resp),
+            patch.object(provider2._client, "post", return_value=show_resp2),
+            patch.object(provider2, "_warm_up"),
+        ):
+            provider2.start()
+            provider2.stop()
+
+        self.assertAlmostEqual(provider2.detected_model_params_b, 3.2, places=2)
+        self.assertFalse(provider2.uses_llm_tool_decision())
+
+        # Case 3: /api/show fails -> start() succeeds and preserves name-parsed size
+        provider3 = LLMProvider(
+            LLMProviderConfig(model="qwen3.5:4b", tool_decision_mode="auto"),
+            tool_manager=MagicMock(),
+        )
+        with (
+            patch.object(provider3._client, "get", return_value=ver_resp),
+            patch.object(provider3._client, "post", side_effect=httpx.ConnectError("unreachable")),
+            patch.object(provider3, "_warm_up"),
+        ):
+            provider3.start()
+            provider3.stop()
+
+        self.assertAlmostEqual(provider3.detected_model_params_b, 4.0, places=2)
+        self.assertTrue(provider3.uses_llm_tool_decision())
+
+    def test_generate_and_warmup_for_small_model_uses_regex_gating(self) -> None:
+        from unittest.mock import patch
+        from services.llm.src.llm_provider import LLMProvider, LLMProviderConfig
+
+        mock_tm = MagicMock()
+        mock_tm.get_ollama_tools.return_value = self._all_tools()
+        mock_tm.installed_tool_names = set()
+        provider = LLMProvider(
+            LLMProviderConfig(model="llama3.2:3b", tools_enabled=True, tool_decision_mode="auto"),
+            tool_manager=mock_tm,
+        )
+        callbacks = self._make_dummy_callbacks()
+
+        # Casual prompt: NO tools, default system prompt
+        with patch.object(provider, "_stream_or_collect_tools", return_value=([], "Why did the chicken...")) as mock_stream:
+            provider.generate([Message(role="user", content="Tell me a joke")], callbacks)
+            payload = mock_stream.call_args[0][0]
+            self.assertNotIn("tools", payload)
+            self.assertNotIn("TOOL CALLING POLICY", payload["messages"][0]["content"])
+
+        # Tool-intent prompt: select_relevant_tools and tool prompt
+        with patch.object(provider, "_stream_or_collect_tools", return_value=([], "Checking weather.")) as mock_stream:
+            provider.generate([Message(role="user", content="What is the weather in Paris?")], callbacks)
+            payload = mock_stream.call_args[0][0]
+            self.assertIn("tools", payload)
+            names = {t["function"]["name"] for t in payload["tools"]}
+            self.assertEqual(names, {"duckduckgo_search", "get_weather_forecast"})
+            self.assertIn("TOOL CALLING POLICY", payload["messages"][0]["content"])
+
+        # Warm-up: NO tools, default system prompt
+        with patch.object(provider._client, "post") as mock_post:
+            provider._warm_up()
+            mock_post.assert_called_once()
+            sent = mock_post.call_args.kwargs["json"]
+            self.assertNotIn("tools", sent)
+            self.assertNotIn("TOOL CALLING POLICY", sent["messages"][0]["content"])
+
+    def test_generate_and_warmup_for_4b_plus_model_uses_native_llm_tools(self) -> None:
+        from unittest.mock import patch
+        from services.llm.src.llm_provider import LLMProvider, LLMProviderConfig
+
+        mock_tm = MagicMock()
+        mock_tm.get_ollama_tools.return_value = self._all_tools()
+        mock_tm.installed_tool_names = set()
+        provider = LLMProvider(
+            LLMProviderConfig(model="qwen3.5:4b", tools_enabled=True, tool_decision_mode="auto"),
+            tool_manager=mock_tm,
+        )
+        callbacks = self._make_dummy_callbacks()
+        expected_core = {
+            "duckduckgo_search",
+            "get_stock_price",
+            "get_weather_forecast",
+            "get_current_time",
+        }
+
+        # Casual prompt: still includes slim core tools + policy so LLM decides natively
+        with patch.object(provider, "_stream_or_collect_tools", return_value=([], "Why did the chicken...")) as mock_stream:
+            provider.generate([Message(role="user", content="Tell me a joke")], callbacks)
+            payload = mock_stream.call_args[0][0]
+            self.assertIn("tools", payload)
+            names = {t["function"]["name"] for t in payload["tools"]}
+            self.assertEqual(names, expected_core)
+            self.assertIn("TOOL CALLING POLICY", payload["messages"][0]["content"])
+
+        # Warm-up: includes core tools + tool prompt
+        with patch.object(provider._client, "post") as mock_post:
+            provider._warm_up()
+            mock_post.assert_called_once()
+            sent = mock_post.call_args.kwargs["json"]
+            self.assertIn("tools", sent)
+            names = {t["function"]["name"] for t in sent["tools"]}
+            self.assertEqual(names, expected_core)
+            self.assertIn("TOOL CALLING POLICY", sent["messages"][0]["content"])
+
+
 if __name__ == "__main__":
     unittest.main()

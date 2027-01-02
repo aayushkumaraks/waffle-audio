@@ -5,6 +5,7 @@ from .llm_provider import (
     LLMProvider,
     LLMProviderConfig,
     LLMProviderError,
+    parse_model_parameter_size_b,
 )
 from .llm_service import (
     LLMListener,
@@ -24,4 +25,5 @@ __all__ = [
     "LLMServiceError",
     "ServiceAlreadyStarted",
     "ServiceNotStarted",
+    "parse_model_parameter_size_b",
 ]

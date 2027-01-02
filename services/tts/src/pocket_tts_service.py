@@ -32,7 +32,7 @@ class PocketTTSService(BaseTTSService):
             voice_target = resolve_voice_spec(self._config.voice or POCKET_TTS_DEFAULT_VOICE)
             return engine, engine.get_state_for_audio_prompt(voice_target)
         # Local cache first (no network); contact Hugging Face only if data is missing.
-        engine, self._voice_state = load_local_first(load); self._engine = engine
+        engine, self._voice_state = load_local_first(load, description="Pocket TTS"); self._engine = engine
     def _unload_engine(self) -> None:
         self._engine = None; self._voice_state = None
     def _stream_audio(self, text: str) -> tuple[Iterator[AudioBuffer], int]:

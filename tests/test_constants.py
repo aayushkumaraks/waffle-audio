@@ -69,6 +69,18 @@ class TestConstants(unittest.TestCase):
         self.assertTrue(len(resolve_voice_spec("alba")) > 0)
         self.assertEqual(resolve_voice_spec("custom_path.wav"), "custom_path.wav")
 
+    def test_qwen_tts_and_model_aware_tool_constants(self) -> None:
+        import constants
+
+        self.assertEqual(constants.OLLAMA_TOOL_DECISION_MODE, "auto")
+        self.assertEqual(constants.OLLAMA_LLM_TOOL_MIN_PARAMS_B, 4.0)
+        self.assertEqual(
+            constants.QWEN_TTS_MODEL, "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
+        )
+        self.assertEqual(constants.QWEN_TTS_DEFAULT_VOICE, "Ryan")
+        self.assertEqual(constants.QWEN_TTS_DEFAULT_LANGUAGE, "English")
+        self.assertEqual(constants.QWEN_TTS_CACHE_DIR, "voiceModels/qwen-tts-cache")
+
 
 if __name__ == "__main__":
     unittest.main()

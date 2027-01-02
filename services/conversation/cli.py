@@ -182,7 +182,16 @@ def main() -> None:
             provider = LLMProvider(LLMProviderConfig())
             llm = LLMService(provider)
             tool_count = len(provider.tool_manager.get_ollama_tools())
-            console.log(f"[green]✓[/green] LLM Service initialized (model: {OLLAMA_MODEL}, tools available: {tool_count})")
+            params_label = (
+                f"{provider.detected_model_params_b:.1f}B"
+                if provider.detected_model_params_b is not None
+                else "unknown"
+            )
+            console.log(
+                f"[green]✓[/green] LLM Service initialized "
+                f"(model: {OLLAMA_MODEL}, params: {params_label}, "
+                f"tool mode: {provider.effective_tool_decision_mode}, tools available: {tool_count})"
+            )
 
             status.update("[bold cyan]Loading Text-to-Speech engine...[/bold cyan]")
             from services.tts.src import TTSConfig, TTSService
@@ -251,7 +260,24 @@ def main() -> None:
             console.log("[green]✓[/green] Audio Player started")
 
             status.update("[bold cyan]Starting TTS engine (loading models & voices)...[/bold cyan]")
-            tts.start()
+            from services.tts.src.hf_cache import hf_download_hooks
+
+            def _on_hf_download_start(desc: str) -> None:
+                status.stop()
+                console.print(f"[bold yellow]⬇ Downloading {desc} from Hugging Face...[/bold yellow]")
+
+            def _on_hf_download_end(desc: str, success: bool) -> None:
+                if success:
+                    console.print(f"[green]✓[/green] Downloaded {desc} from Hugging Face")
+                else:
+                    console.print(f"[red]✗[/red] Failed downloading {desc} from Hugging Face")
+                status.start()
+
+            with hf_download_hooks(
+                on_start=_on_hf_download_start,
+                on_end=_on_hf_download_end,
+            ):
+                tts.start()
             provider.phrase_manager.prewarm_cache_async(
                 categories=("search", "weather", "time", "general"),
                 phrases_per_category=2,
@@ -342,6 +368,10 @@ def main() -> None:
         pass
     except Exception as exc:
         logger.exception("Unexpected error in CLI loop: %s", exc)
+        console.print(
+            f"\n[bold red]Error:[/bold red] {exc}\n"
+            "[dim]See logs/voicechat.log for full traceback.[/dim]"
+        )
     finally:
         if stream is not None:
             try:
